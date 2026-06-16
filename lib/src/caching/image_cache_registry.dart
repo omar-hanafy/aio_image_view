@@ -1,6 +1,8 @@
 import 'dart:io';
 
 import 'package:aio_image_view/src/caching/cache_config.dart';
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/painting.dart';
 import 'package:aio_image_view/src/caching/cache_key_strategy.dart';
 import 'package:aio_image_view/src/caching/cache_metrics.dart';
 import 'package:aio_image_view/src/caching/circuit_breaker.dart';
@@ -210,6 +212,48 @@ class ImageCacheRegistry {
       explicitKey: explicitKey,
       userId: _currentUserId,
       isPrivate: isPrivate,
+    );
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // Image providers
+  // ─────────────────────────────────────────────────────────────────────────
+
+  /// Creates an [ImageProvider] backed by the same bucket manager and cache
+  /// key strategy as [ImageView], so bytes are shared with widget rendering.
+  ///
+  /// Use this for `precacheImage`, `DecorationImage`, and other API surfaces
+  /// that require a provider instead of a widget:
+  ///
+  /// ```dart
+  /// await precacheImage(
+  ///   imageCaches.providerFor(url, bucket: ImageCacheBucket.content),
+  ///   context,
+  /// );
+  /// ```
+  ///
+  /// *   [bucket]: Selects the cache manager. Defaults to
+  ///     [ImageCacheBucket.content].
+  /// *   [cacheKey]: Explicit override; when null the key comes from
+  ///     [buildCacheKey] (volatile params stripped, deterministic).
+  /// *   [isPrivate]: Scopes the generated key to the current user ID, same
+  ///     semantics as [ImageView.isPrivateImage].
+  /// *   [maxWidth] / [maxHeight]: Optional disk-cache resize bounds, matching
+  ///     `CachedNetworkImage.maxWidthDiskCache` / `maxHeightDiskCache`.
+  ImageProvider providerFor(
+    String url, {
+    ImageCacheBucket bucket = ImageCacheBucket.content,
+    String? cacheKey,
+    bool isPrivate = false,
+    int? maxWidth,
+    int? maxHeight,
+  }) {
+    return CachedNetworkImageProvider(
+      url,
+      cacheManager: getManager(bucket),
+      cacheKey: buildCacheKey(url, explicitKey: cacheKey, isPrivate: isPrivate),
+      maxWidth: maxWidth,
+      maxHeight: maxHeight,
     );
   }
 
