@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.1.0] - 2026-06-12
+
+### Added
+
+- `ImageCacheRegistry.providerFor(url, {bucket, cacheKey, isPrivate, maxWidth, maxHeight})`:
+  creates an `ImageProvider` backed by the same bucket cache manager and
+  normalized cache key as `ImageView`, so `precacheImage`, `DecorationImage`,
+  and other provider-based APIs share bytes with widget rendering.
+
 ## [1.0.1] - 2026-05-24
 
 ### Changed
