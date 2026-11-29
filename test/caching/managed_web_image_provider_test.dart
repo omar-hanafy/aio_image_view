@@ -632,7 +632,7 @@ void main() {
     },
   );
 
-  for (final replacement in ['none', 'stored', 'resolved']) {
+  for (final replacement in ['none', 'stored', 'in-place', 'resolved']) {
     final replace = replacement != 'none';
     testWidgets(
       replace
@@ -680,6 +680,8 @@ void main() {
             PaintingBinding.instance.imageCache.evict(provider);
             cache.responses = () => Stream.value(_file(base64Decode(_bluePng)));
             expect(await tester.runAsync(() => _widths(provider).first), 2);
+          } else if (replacement == 'in-place') {
+            await file.file.writeAsBytes(base64Decode(_bluePng));
           } else if (replace) {
             final replacement = MemoryFileSystem().file('/newer-avatar')
               ..writeAsBytesSync(base64Decode(_bluePng));
@@ -741,6 +743,34 @@ void main() {
     expect(stored, isNotNull);
     expect(await stored!.file.readAsBytes(), blue);
   });
+
+  test(
+    'a replacement with identical file metadata survives a failed decode',
+    () async {
+      final managed = CacheWriteBarrier(_LookupCache());
+      addTearDown(managed.dispose);
+      final file = await managed.putFile(_url, base64Decode(_redPng));
+      final image = ManagedWebImageProvider(_url, cacheManager: managed);
+      final codec = _DeferredCodec();
+      final stream = _withDecoder(image, (buffer, {getTargetSize}) async {
+        buffer.dispose();
+        return codec;
+      });
+      final error = StateError('corrupt frame');
+      final failed = expectLater(
+        _streamWidths(stream).first,
+        throwsA(same(error)),
+      );
+      await codec.requested.future;
+      final blue = base64Decode(_bluePng);
+      await file.writeAsBytes(blue);
+      codec.result.completeError(error);
+      await failed;
+      final current = await managed.getFileFromCache(_url);
+      expect(current, isNotNull);
+      expect(await current!.file.readAsBytes(), blue);
+    },
+  );
 
   test(
     'a replacement stored at another decode size survives a failed first frame',

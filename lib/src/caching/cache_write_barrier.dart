@@ -243,17 +243,19 @@ class CacheWriteBarrier implements CacheManager, ImageCacheManager {
       _run(() => _manager.removeFile(key), keys: [key], exclusive: true);
 
   /// Removes the entry for [key] when its current file matches [matches].
-  Future<void> removeFileIf(String key, bool Function(FileInfo) matches) =>
-      _run(
-        () async {
-          final current = await _manager.getFileFromCache(key);
-          if (current != null && matches(current)) {
-            await _manager.removeFile(key);
-          }
-        },
-        keys: [key],
-        exclusive: true,
-      );
+  Future<void> removeFileIf(
+    String key,
+    FutureOr<bool> Function(FileInfo) matches,
+  ) => _run(
+    () async {
+      final current = await _manager.getFileFromCache(key);
+      if (current != null && await matches(current)) {
+        await _manager.removeFile(key);
+      }
+    },
+    keys: [key],
+    exclusive: true,
+  );
 
   @override
   Future<void> dispose() => _exclusive(() async {

@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:aio_image_view/src/caching/cache_write_barrier.dart';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'package:flutter/scheduler.dart';
@@ -125,16 +127,17 @@ class _ManagedImageStream extends ImageStreamCompleter {
 
   bool _inputFinished = false;
   bool _handledFailure = false;
-  FileInfo? _failedFile;
+  ({FileInfo file, Digest? digest})? _failedFile;
 
   void _animationFailed(
     int revision,
     FileInfo file,
+    Digest digest,
     Object error,
     StackTrace stack,
   ) {
     if (_disposed || revision != _latestFile) return;
-    _failedFile = file;
+    _failedFile = (file: file, digest: digest);
     _latestFileError = (error, stack);
     // A still-open manager stream can replace a damaged animation.
     if (_inputFinished) unawaited(_settle(null));
@@ -181,8 +184,9 @@ class _ManagedImageStream extends ImageStreamCompleter {
 
   Future<void> _read(FileInfo file, int revision) async {
     ui.FrameInfo? frame;
+    Uint8List? bytes;
     try {
-      final bytes = await file.file.readAsBytes();
+      bytes = await file.file.readAsBytes();
       if (_obsolete(revision)) return;
       final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
       if (_obsolete(revision)) {
@@ -214,6 +218,8 @@ class _ManagedImageStream extends ImageStreamCompleter {
         frame = null;
         setImage(ImageInfo(image: image, scale: key.scale));
       } else {
+        // A later frame can fail after this path has been overwritten.
+        final digest = sha256.convert(bytes);
         final animation = _ManagedAnimation(
           codec,
           frame,
@@ -225,7 +231,7 @@ class _ManagedImageStream extends ImageStreamCompleter {
             }
           },
           onError: (error, stack) =>
-              _animationFailed(revision, file, error, stack),
+              _animationFailed(revision, file, digest, error, stack),
         );
         frame = null;
         _decoding.remove(revision);
@@ -235,7 +241,10 @@ class _ManagedImageStream extends ImageStreamCompleter {
     } on Object catch (error, stack) {
       if (revision == _latestFile && !_disposed) {
         _latestFileError = (error, stack);
-        _failedFile = file;
+        _failedFile = (
+          file: file,
+          digest: bytes == null ? null : sha256.convert(bytes),
+        );
       }
     } finally {
       frame?.image.dispose();
@@ -288,12 +297,22 @@ class _ManagedImageStream extends ImageStreamCompleter {
       try {
         // A different size or a direct manager write may have replaced the
         // original file while its bytes or any of its frames were decoding.
-        bool matches(FileInfo current) =>
-            _ownsKey &&
-            identical(current.file.fileSystem, failedFile.file.fileSystem) &&
-            current.file.path == failedFile.file.path &&
-            current.originalUrl == failedFile.originalUrl &&
-            current.validTill == failedFile.validTill;
+        Future<bool> matches(FileInfo current) async {
+          final original = failedFile.file;
+          if (!_ownsKey ||
+              !identical(current.file.fileSystem, original.file.fileSystem) ||
+              current.file.path != original.file.path ||
+              current.originalUrl != original.originalUrl ||
+              current.validTill != original.validTill) {
+            return false;
+          }
+          final digest = failedFile.digest;
+          // A failed read identifies a missing file only while it stays missing.
+          final sameBody = digest == null
+              ? !await current.file.exists()
+              : await sha256.bind(current.file.openRead()).first == digest;
+          return sameBody && _ownsKey;
+        }
 
         final manager = key.cacheManager;
         if (manager is CacheWriteBarrier) {
@@ -301,7 +320,7 @@ class _ManagedImageStream extends ImageStreamCompleter {
         } else {
           // An external manager may only expose separate lookup and removal.
           final current = await manager.getFileFromCache(key._storageKey);
-          if (current != null && matches(current)) {
+          if (current != null && await matches(current)) {
             await manager.removeFile(key._storageKey);
           }
         }

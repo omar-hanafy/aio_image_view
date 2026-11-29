@@ -234,6 +234,8 @@ The URL and asset paths are tested in JavaScript and WebAssembly. The pub.dev pl
 
 Ordinary public raster URLs use the browser's image loader. Headers, a custom cache manager, or a user-scoped cache key select an HTTP request through the manager. For cross-origin requests, the image server must allow the app's origin and any requested headers through CORS. The built-in browser buckets keep files in memory for the session. Native buckets use disk storage. Use assets or URLs for browser images. Local filesystem paths are available on native platforms.
 
+When decoding fails, the built-in browser cache checks the stored bytes before removing a corrupt image. Custom cache managers expose separate lookup and removal operations, so cleanup is best effort when another caller writes the same key concurrently.
+
 ## Architecture Details
 
 *   **ResilientFileService**: A custom implementation of `FileService` that wraps `http.Client`. It manages a shared connection pool, handles retries with backoff, and strictly limits global concurrency (default: 6) to protect bandwidth on poor networks.
