@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:aio_image_view/src/caching/cache_write_barrier.dart';
@@ -309,7 +308,7 @@ class _ManagedImageStream extends ImageStreamCompleter {
           final digest = failedFile.digest;
           // A failed read identifies a missing file only while it stays missing.
           final sameBody = digest == null
-              ? !await current.file.exists()
+              ? !current.file.existsSync()
               : await sha256.bind(current.file.openRead()).first == digest;
           return sameBody && _ownsKey;
         }
