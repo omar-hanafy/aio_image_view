@@ -9,65 +9,58 @@ permissions:
 
 jobs:
   release:
+    if: ${{ !github.event.deleted }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          token: ${{ secrets.TAG_PUSH_PAT }}
+          persist-credentials: false
 
-      - name: Check pubspec change
-        id: changes
+      - name: Compare package versions
+        id: version
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: ruby .github/workflows/release-version.rb "$GITHUB_REF_NAME" "$BEFORE_SHA" "$RUNNER_TEMP/release-notes.md" >> "$GITHUB_OUTPUT"
+
+      - name: Push immutable tag
+        if: steps.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.TAG_PUSH_PAT }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
-          if git diff --name-only ${{ github.event.before }} ${{ github.sha }} | grep -q '^pubspec.yaml$'; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+          ref="refs/tags/$RELEASE_TAG"
+          if git show-ref --verify --quiet "$ref"; then
+            if [[ "$(git rev-parse "$ref^{commit}")" != "$GITHUB_SHA" ]]; then
+              echo "Tag $RELEASE_TAG already points to a different commit." >&2
+              exit 1
+            fi
+            echo "Tag $RELEASE_TAG already points to this release."
           else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+              push origin "$GITHUB_SHA:$ref"
           fi
-
-      - name: Compute tag
-        id: tag
-        if: steps.changes.outputs.changed == 'true'
-        run: |
-          package=$(awk '/^name:/ {print $2}' pubspec.yaml)
-          version=$(awk '/^version:/ {print $2}' pubspec.yaml)
-          if [[ -z "$package" || -z "$version" ]]; then
-            echo "Failed to read package name or version from pubspec.yaml"
-            exit 1
-          fi
-          if [[ "${GITHUB_REF_NAME}" == "main" && "$version" == *-* ]]; then
-            echo "Main requires a stable version (no pre-release suffix)."
-            exit 1
-          fi
-          if [[ "${GITHUB_REF_NAME}" == "dev" && "$version" != *-* ]]; then
-            echo "Dev requires a pre-release version suffix (e.g. -dev.1)."
-            exit 1
-          fi
-          echo "tag=${package}-v${version}" >> "$GITHUB_OUTPUT"
-
-      - name: Fail if tag exists
-        if: steps.changes.outputs.changed == 'true'
-        run: |
-          tag="${{ steps.tag.outputs.tag }}"
-          if git rev-parse "$tag" >/dev/null 2>&1; then
-            echo "Tag $tag already exists. Bump version and re-run."
-            exit 1
-          fi
-
-      - name: Create and push tag
-        if: steps.changes.outputs.changed == 'true'
-        run: |
-          tag="${{ steps.tag.outputs.tag }}"
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag "$tag"
-          git push origin "$tag"
 
       - name: Create GitHub release
-        if: steps.changes.outputs.changed == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.tag.outputs.tag }}
-          generate_release_notes: true
-          prerelease: ${{ github.ref_name == 'dev' }}
+        if: steps.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          expected=stable
+          args=(--verify-tag --title "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md")
+          if [[ "$GITHUB_REF_NAME" == dev ]]; then
+            expected=prerelease
+            args+=(--prerelease)
+          fi
+          if state=$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease \
+              --jq 'if .isDraft then "draft" elif .isPrerelease then "prerelease" else "stable" end'); then
+            if [[ "$state" != "$expected" ]]; then
+              echo "Release $RELEASE_TAG exists as $state. Expected a published $expected release." >&2
+              exit 1
+            fi
+            echo "Release $RELEASE_TAG is already published as $expected."
+          else
+            gh release create "$RELEASE_TAG" "${args[@]}"
+          fi

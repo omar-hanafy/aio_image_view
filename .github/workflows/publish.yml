@@ -4,13 +4,30 @@ on:
   push:
     tags:
       - 'aio_image_view-v*'
-  workflow_dispatch:
-
-permissions:
-  contents: read
 
 jobs:
-  publish:
+  verify-tag:
+    name: Verify release tag
+    if: github.event.created
     permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the protected release checker and canonical refs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify package, tag and release lane
+        run: ruby .github/workflows/release-version.rb --verify-tag "$GITHUB_REF_NAME" "$GITHUB_SHA"
+
+  publish:
+    needs: verify-tag
+    if: github.event.created
+    permissions:
+      contents: read
       id-token: write
     uses: dart-lang/setup-dart/.github/workflows/publish.yml@v1
+    with:
+      working-directory: .
