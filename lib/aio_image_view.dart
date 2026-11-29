@@ -1,6 +1,6 @@
 /// A battle-hardened image rendering and caching library for Flutter.
 ///
-/// [ImageView] is designed for high-scale applications (10M+ users) operating in
+/// `ImageView` is designed for high-scale applications (10M+ users) operating in
 /// hostile network environments. It provides a unified interface for network,
 /// asset, file, and SVG images with built-in resilience strategies.
 ///
@@ -39,6 +39,7 @@
 /// Initialize the cache registry at startup:
 /// ```dart
 /// void main() {
+///   WidgetsFlutterBinding.ensureInitialized();
 ///   imageCaches.initialize(
 ///     metricsCallback: kDebugMode ? debugMetricsCallback : null,
 ///   );

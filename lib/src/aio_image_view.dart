@@ -1,12 +1,25 @@
-import 'dart:io';
-
+import 'package:aio_image_view/src/caching/cache_config.dart';
+import 'package:aio_image_view/src/caching/cache_user.dart';
+import 'package:aio_image_view/src/caching/image_cache_registry.dart';
+import 'package:aio_image_view/src/caching/managed_web_image_provider.dart';
+import 'package:aio_image_view/src/caching/web_image_loader.dart';
+import 'package:aio_image_view/src/file_image_stub.dart'
+    if (dart.library.io) 'package:aio_image_view/src/file_image_io.dart';
+import 'package:aio_image_view/src/svg_loading.dart';
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show SynchronousFuture, kIsWeb;
+// SDK Material apps retain a distinct theme on Flutter 3.50.
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart'
+    as sdk
+    show CircularProgressIndicator, ProgressIndicatorTheme, Theme;
+import 'package:flutter/services.dart' show ByteData, Uint8List;
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:flutter_shimmer_effects/flutter_shimmer_effects.dart';
 import 'package:flutter_svg/flutter_svg.dart';
-import 'package:aio_image_view/src/caching/cache_config.dart';
-import 'package:aio_image_view/src/caching/image_cache_registry.dart';
+import 'package:http/http.dart' as http;
+import 'package:material_ui/material_ui.dart';
+import 'package:octo_image/octo_image.dart';
 
 export 'package:cached_network_image/cached_network_image.dart'
     show ProgressIndicatorBuilder;
@@ -46,8 +59,8 @@ class ShimmerConfig {
 
   /// The duration of one complete shimmer cycle.
   ///
-  /// Controls the speed of the animation.
-  /// Defaults to `1500ms`.
+  /// Changing the period updates a visible placeholder's animation speed.
+  /// Defaults to 1500 milliseconds.
   final Duration period;
 
   /// The direction the shimmer highlight moves.
@@ -78,16 +91,15 @@ class ImagePlaceholders {
     double opacity = 0,
     BoxFit? fit,
     String? package,
-  }) =>
-      Image.asset(
-        asset,
-        fit: fit,
-        width: width ?? dimension,
-        height: height ?? dimension,
-        colorBlendMode: opacity > 0 ? BlendMode.modulate : null,
-        color: opacity > 0 ? Colors.white.withValues(alpha: opacity) : null,
-        package: package,
-      );
+  }) => Image.asset(
+    asset,
+    fit: fit,
+    width: width ?? dimension,
+    height: height ?? dimension,
+    colorBlendMode: opacity > 0 ? BlendMode.modulate : null,
+    color: opacity > 0 ? Colors.white.withValues(alpha: opacity) : null,
+    package: package,
+  );
 
   /// Creates a shimmer loading placeholder.
   ///
@@ -99,7 +111,8 @@ class ImagePlaceholders {
     double? dimension,
     ShimmerConfig? shimmerConfig,
   }) {
-    final config = shimmerConfig ??
+    final config =
+        shimmerConfig ??
         ShimmerConfig(
           baseColor: Colors.grey[300]!,
           highlightColor: Colors.grey[100]!,
@@ -138,12 +151,35 @@ class ImagePlaceholders {
       child: SizedBox(
         width: size,
         height: size,
-        child: CircularProgressIndicator(
-          strokeWidth: strokeWidth,
-          color: color,
+        child: Builder(
+          builder: (context) => _loadingIndicator(context, strokeWidth, color),
         ),
       ),
     );
+  }
+
+  static Widget _loadingIndicator(
+    BuildContext context,
+    double strokeWidth,
+    Color? color,
+  ) {
+    var useSdkTheme = false;
+    context.visitAncestorElements((element) {
+      final widget = element.widget;
+      if (widget is ProgressIndicatorTheme || widget is Theme) return false;
+      if (widget is sdk.ProgressIndicatorTheme || widget is sdk.Theme) {
+        useSdkTheme = true;
+        return false;
+      }
+      return true;
+    });
+    if (useSdkTheme) {
+      return sdk.CircularProgressIndicator(
+        strokeWidth: strokeWidth,
+        color: color,
+      );
+    }
+    return CircularProgressIndicator(strokeWidth: strokeWidth, color: color);
   }
 
   /// Creates an error placeholder with an icon and optional message.
@@ -236,15 +272,11 @@ class ImagePlaceholders {
   }
 }
 
-/// A versatile image widget that handles network, asset, and file images with various customization options.
+/// An image from a network URL, bundled asset, or native file.
 ///
-/// [ImageView] is the primary entry point for displaying images in the application.
-/// It abstracts away the complexity of:
-/// *   **Source resolution:** Automatically handles Network (URL), File (Path), and Asset sources.
-/// *   **Caching:** Intelligent multi-bucket caching via [ImageCacheRegistry].
-/// *   **Resilience:** Built-in retries, circuit breakers, and offline support.
-/// *   **Performance:** Automatic memory cache sizing and thumbnail generation.
-/// *   **UX:** Unified placeholder, error, and shimmer states.
+/// The widget recognizes raster and SVG sources and displays the configured
+/// loading or error placeholder. Network rasters use [ImageCacheRegistry]
+/// for cache management. SVGs cache compiled vector data.
 ///
 /// ## Usage
 ///
@@ -280,7 +312,8 @@ class ImagePlaceholders {
 class ImageView extends StatelessWidget {
   /// Creates an [ImageView].
   ///
-  /// Exactly one of [url], [path], or [asset] must be provided.
+  /// Provide at least one source. A [path] takes precedence over an [asset],
+  /// which takes precedence over a [url].
   const ImageView({
     super.key,
     this.url,
@@ -344,14 +377,14 @@ class ImageView extends StatelessWidget {
     this.filterQuality = FilterQuality.low,
     this.cacheBucket = ImageCacheBucket.content,
     bool? isPrivateImage,
-  })  : height = dimension ?? height,
-        width = dimension ?? width,
-        isPrivateImage =
-            isPrivateImage ?? (cacheBucket == ImageCacheBucket.avatar),
-        assert(
-          url != null || path != null || asset != null,
-          'At least one of url, path, or asset must be provided',
-        );
+  }) : height = dimension ?? height,
+       width = dimension ?? width,
+       isPrivateImage =
+           isPrivateImage ?? (cacheBucket == ImageCacheBucket.avatar),
+       assert(
+         url != null || path != null || asset != null,
+         'At least one of url, path, or asset must be provided',
+       );
 
   /// The remote URL of the image to display.
   ///
@@ -363,7 +396,8 @@ class ImageView extends StatelessWidget {
   /// The local file system path of the image.
   ///
   /// Takes precedence over [url] and [asset] if provided.
-  /// Used for images picked from gallery or saved locally.
+  /// Used for images picked from a gallery or saved locally. Browsers display
+  /// the configured error state for native file paths.
   final String? path;
 
   /// The application asset path (e.g., 'assets/images/logo.png').
@@ -419,15 +453,15 @@ class ImageView extends StatelessWidget {
   /// Useful for avatars.
   final bool circular;
 
-  /// Whether the [path] points to a video file that needs a thumbnail generated.
+  /// Whether the [path] points to a video instead of an image.
   ///
-  /// If true, attempts to generate a thumbnail from the video file at [path].
+  /// Video paths currently display the configured error state.
   final bool isThumbnail;
 
   /// Whether the image source is an SVG.
   ///
-  /// If true, forces the use of [SvgPicture] instead of standard [Image] widgets.
-  /// Auto-detection is also performed based on file extension.
+  /// Set this for an SVG without a file extension. Otherwise the widget
+  /// recognizes a case-insensitive `.svg` suffix on assets, files and URL paths.
   final bool isSVG;
 
   /// Whether to apply a semi-transparent grey overlay on top of the image.
@@ -447,16 +481,13 @@ class ImageView extends StatelessWidget {
 
   /// Whether to use the shimmer effect as the default placeholder.
   ///
-  /// If true, shows a [Shimmer] effect instead of a static loader.
+  /// If true, shows a [Shimmer] that respects the reduced-motion preference.
   /// Configurable via [shimmerConfig].
   final bool useShimmerEffect;
 
-  /// The opacity of the image.
+  /// A positive opacity up to 1.0 modulates the image alpha.
   ///
-  /// Value between 0.0 and 1.0.
-  /// *   `0.0`: Fully transparent (invisible).
-  /// *   `1.0`: Fully opaque (default, technically 0 passed to code but handled as no-op).
-  /// *   `> 0`: Applies `Color.white.withValues(alpha: opacity)` with [BlendMode.modulate].
+  /// The default of zero displays the original image colors.
   final double opacity;
 
   /// How to align the image within its bounds.
@@ -487,12 +518,14 @@ class ImageView extends StatelessWidget {
 
   /// The duration of the fade-in animation when the image loads.
   ///
-  /// Defaults to `300ms`.
+  /// Defaults to 300 milliseconds. Network fades are skipped when the ambient
+  /// [MediaQueryData.disableAnimations] is true.
   final Duration fadeInDuration;
 
   /// The duration of the fade-out animation for placeholders.
   ///
-  /// Defaults to `300ms`.
+  /// Defaults to 300 milliseconds. Network fades are skipped when the ambient
+  /// [MediaQueryData.disableAnimations] is true.
   final Duration fadeOutDuration;
 
   /// The curve of the fade-in animation.
@@ -505,15 +538,15 @@ class ImageView extends StatelessWidget {
   /// Defaults to [Curves.easeOut].
   final Curve fadeOutCurve;
 
-  /// A custom cache key for network images.
+  /// An explicit cache identity for a network image, shared across users.
   ///
-  /// By default, [ImageView] generates a stable key using [ImageCacheRegistry.buildCacheKey],
-  /// which strips volatile query parameters. Use this to override that behavior.
+  /// Rasters otherwise use [ImageCacheRegistry.buildCacheKey]. SVGs otherwise
+  /// use the complete URL. SVG requests also distinguish headers and SVG theme.
   final String? cacheKey;
 
-  /// A custom [CacheManager] to use for network images.
+  /// A custom [CacheManager] for network rasters.
   ///
-  /// If null, the appropriate manager is selected from [imageCaches] based on [cacheBucket].
+  /// Defaults to the manager for [cacheBucket]. SVGs use the SVG byte cache.
   final CacheManager? cacheManager;
 
   /// The width to decode the image to in memory.
@@ -536,7 +569,7 @@ class ImageView extends StatelessWidget {
   /// Callback fired when the user taps the image.
   final VoidCallback? onTap;
 
-  /// Callback fired when an error occurs during image loading.
+  /// Reports an image load failure, including when [errorEnabled] is false.
   final ValueChanged<Object>? onError;
 
   /// Whether to allow the user to pinch-to-zoom the image.
@@ -575,10 +608,14 @@ class ImageView extends StatelessWidget {
 
   /// A builder for a custom progress indicator.
   ///
-  /// Used by [CachedNetworkImage].
+  /// Takes precedence over the static loading placeholder for network rasters.
   final ProgressIndicatorBuilder? progressIndicatorBuilder;
 
   /// Custom HTTP headers to send with network image requests.
+  ///
+  /// On the web, raster images use their cache manager for nonempty headers,
+  /// a custom [cacheManager], or a generated user-scoped key. Browser CORS
+  /// rules apply to those requests. Other rasters use the browser image loader.
   final Map<String, String>? headers;
 
   /// Whether to continue showing the old image while a new one loads.
@@ -608,7 +645,12 @@ class ImageView extends StatelessWidget {
   /// Whether to use the old image when the URL changes.
   final bool useOldImageOnUrlChange;
 
-  /// A builder function responsible for creating the widget that represents this image frame.
+  /// A custom presentation for each raster frame.
+  ///
+  /// Raster images supply Flutter's frame index and synchronous-load status.
+  /// The frame is null while loading. A custom network frame builder controls
+  /// the transition. SVGs supply a null frame while loading, then frame zero
+  /// with `wasSynchronouslyLoaded` set to false.
   final ImageFrameBuilder? frameBuilder;
 
   /// The scale factor to apply to the image.
@@ -629,51 +671,36 @@ class ImageView extends StatelessWidget {
   /// Defaults to [FilterQuality.low] for performance.
   final FilterQuality filterQuality;
 
-  /// The cache bucket to use for network images.
+  /// The cache bucket for network rasters and the default for [isPrivateImage].
   ///
-  /// Controls retention policy, eviction, and network resilience settings.
   /// Defaults to [ImageCacheBucket.content].
   final ImageCacheBucket cacheBucket;
 
-  /// Whether this is a private/user-scoped image.
+  /// Whether generated network cache keys are scoped to the active user.
   ///
-  /// *   `true`: The cache key is prefixed with the current User ID (if logged in).
-  /// *   `false`: The cache key is global (shared across users).
-  ///
-  /// Defaults to `true` if [cacheBucket] is [ImageCacheBucket.avatar], otherwise `false`.
+  /// Defaults to true for [ImageCacheBucket.avatar]. An explicit [cacheKey]
+  /// takes precedence. Mounted private images follow active user changes.
   final bool isPrivateImage;
 
-  /// Generate video thumbnail from local path
-  Future<String> _getLocalVideoThumbnail(String videoPath) async {
-    // we do not need that now.
-    return '';
-  }
-
-  /// Validate and generate URL for network images
+  /// The supplied URL when it has a valid host, or an empty string.
   String generateUrl() {
-    if (url == null || url!.isEmpty) return '';
-
-    try {
-      final uri = Uri.parse(url!);
-      if (uri.host.isEmpty) {
-        return '';
-      }
-      return url!;
-    } catch (e) {
-      debugPrint('Invalid URL: $url, Error: $e');
+    final value = url;
+    if (value == null || Uri.tryParse(value)?.host.isNotEmpty != true) {
       return '';
     }
+    return value;
   }
 
-  /// Generate placeholder widget for loading and error states
+  /// The configured widget for a pending load or a non-null [error].
+  ///
+  /// With no error, [isLoading] must be true to display a placeholder.
   Widget generatePlaceholder({
     Object? error,
     StackTrace? stackTrace,
     bool isLoading = true,
   }) {
-    if (!errorEnabled || error == null) {
-      // When no error, show loading indicator if it's in loading state
-      if (!isLoading) return const SizedBox.shrink();
+    if (error == null) {
+      if (!isLoading || !placeHolderEnabled) return const SizedBox.shrink();
 
       // Use custom placeholder widget if provided
       if (placeholderWidget != null) return placeholderWidget!;
@@ -702,7 +729,7 @@ class ImageView extends StatelessWidget {
       return ImagePlaceholders.loadingIndicator(width: width, height: height);
     }
 
-    // When there's an error, show error widget
+    if (!errorEnabled) return const SizedBox.shrink();
     if (errorWidget != null) return errorWidget!;
 
     // Use error asset if provided
@@ -724,164 +751,235 @@ class ImageView extends StatelessWidget {
     );
   }
 
-  /// Generate widget for asset image
-  Widget _generateAssetImage(BuildContext context) {
-    if (isSVG || (asset != null && asset!.endsWith('.svg'))) {
-      return SvgPicture.asset(
-        asset!,
-        theme: svgTheme,
-        fit: fit ?? boxFit ?? BoxFit.contain,
-        width: width,
-        height: height,
-        colorFilter: opacity > 0
-            ? ColorFilter.mode(
-                Colors.white.withValues(alpha: opacity),
-                BlendMode.modulate,
-              )
-            : svgColor != null
-                ? ColorFilter.mode(svgColor!, BlendMode.srcIn)
-                : null,
-        package: package,
-        alignment: alignment,
-        placeholderBuilder:
-            placeHolderEnabled ? (_) => generatePlaceholder() : null,
-        semanticsLabel: semanticLabel,
-      );
-    } else {
-      return Image.asset(
-        asset!,
-        fit: fit ?? boxFit,
-        width: width,
-        height: height,
-        colorBlendMode: opacity > 0 ? BlendMode.modulate : null,
-        color: opacity > 0 ? Colors.white.withValues(alpha: opacity) : null,
-        package: package,
-        alignment: alignment,
-        errorBuilder: (_, e, st) => generatePlaceholder(error: e),
-        semanticLabel: semanticLabel,
-        cacheWidth: memCacheWidth,
-        cacheHeight: memCacheHeight,
-      );
-    }
+  Widget _failedImage(
+    Object error, [
+    StackTrace? stackTrace,
+    bool Function()? isCurrent,
+  ]) {
+    final child = generatePlaceholder(error: error, stackTrace: stackTrace);
+    final callback = onError;
+    if (callback == null) return child;
+    final Object source = path != null
+        ? (path: path)
+        : asset != null
+        ? (asset: asset, package: package)
+        : (url: url);
+    return _ImageLoadError(
+      key: ValueKey(source),
+      error: error,
+      onError: (error) {
+        if (isCurrent == null || isCurrent()) callback(error);
+      },
+      child: child,
+    );
   }
 
-  /// Generate widget for file path image
-  Widget _generatePathImage(BuildContext context) {
+  Widget _rasterImage(
+    ImageProvider<Object> source, {
+    int? cacheWidth,
+    Key? scopeKey,
+    OctoProgressIndicatorBuilder? progressBuilder,
+    ImageErrorWidgetBuilder? errorBuilder,
+    VoidCallback? onFrame,
+    bool sizedProvider = false,
+  }) => _RasterImage(
+    key: scopeKey,
+    view: this,
+    request: (source, cacheWidth, memCacheHeight),
+    errorBuilder: errorBuilder,
+    onFrame: onFrame,
+    source: sizedProvider
+        ? source
+        : ResizeImage.resizeIfNeeded(cacheWidth, memCacheHeight, source),
+    progressBuilder: progressBuilder,
+  );
+
+  Widget _svgPicture(
+    BuildContext context,
+    Object source,
+    Future<Uint8List> Function() read,
+  ) {
+    final theme =
+        svgTheme ?? DefaultSvgTheme.of(context)?.theme ?? const SvgTheme();
+    final buildFrame = frameBuilder;
+    Widget loading(BuildContext context) {
+      final placeholder = placeHolderEnabled
+          ? generatePlaceholder()
+          : SizedBox(width: width, height: height);
+      return buildFrame?.call(context, placeholder, null, false) ?? placeholder;
+    }
+
+    Widget labeled(Widget child) => Semantics(
+      container: semanticLabel != null,
+      image: true,
+      label: semanticLabel,
+      textDirection: Directionality.maybeOf(context) ?? TextDirection.ltr,
+      child: child,
+    );
+
+    return _PreparedSvg(
+      source: source,
+      theme: theme,
+      read: read,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return labeled(_failedImage(snapshot.error!, snapshot.stackTrace));
+        }
+        final data = snapshot.data;
+        if (data == null) return labeled(loading(context));
+        return SvgPicture(
+          _CompiledSvg(data),
+          fit: fit ?? boxFit ?? BoxFit.contain,
+          width: width,
+          height: height,
+          colorFilter: opacity > 0
+              ? ColorFilter.mode(
+                  Colors.white.withValues(alpha: opacity),
+                  BlendMode.modulate,
+                )
+              : svgColor != null
+              ? ColorFilter.mode(svgColor!, BlendMode.srcIn)
+              : null,
+          alignment: alignment,
+          matchTextDirection: matchTextDirection,
+          semanticsLabel: semanticLabel,
+          placeholderBuilder: placeHolderEnabled || buildFrame != null
+              ? loading
+              : null,
+          errorBuilder: (_, error, stackTrace) =>
+              _failedImage(error, stackTrace),
+          imageBuilder: buildFrame == null
+              ? null
+              : (context, child) => buildFrame(context, child, 0, false),
+        );
+      },
+    );
+  }
+
+  bool _isSvg(String path) => isSVG || path.toLowerCase().endsWith('.svg');
+
+  Widget _generateAssetImage(BuildContext context, String asset) {
+    if (_isSvg(asset)) {
+      final bundle = DefaultAssetBundle.of(context);
+      final name = package == null ? asset : 'packages/$package/$asset';
+      final source = SvgAssetLoader(
+        asset,
+        packageName: package,
+        theme: svgTheme,
+      ).cacheKey(context);
+      return _svgPicture(
+        context,
+        source,
+        () async => Uint8List.sublistView(await bundle.load(name)),
+      );
+    }
+    final bundle = DefaultAssetBundle.of(context);
+    final source = scale == 1
+        ? AssetImage(asset, package: package, bundle: bundle)
+        : ExactAssetImage(
+            asset,
+            package: package,
+            bundle: bundle,
+            scale: scale,
+          );
+    return _rasterImage(source, cacheWidth: memCacheWidth);
+  }
+
+  Widget _generatePathImage(BuildContext context, String path) {
+    if (kIsWeb) {
+      return _failedImage('Local file paths are unavailable on the web.');
+    }
     if (isThumbnail) {
-      return FutureBuilder(
-        future: _getLocalVideoThumbnail(path!),
-        builder: (_, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
-            return generatePlaceholder();
-          } else if (snapshot.hasError) {
-            return generatePlaceholder(error: snapshot.error);
-          } else if (!snapshot.hasData || (snapshot.data ?? '').isEmpty) {
-            return generatePlaceholder(error: 'Failed to generate thumbnail');
-          } else {
-            return Image.file(
-              File(snapshot.data!),
-              fit: fit ?? boxFit,
-              colorBlendMode: opacity > 0 ? BlendMode.modulate : null,
-              color:
-                  opacity > 0 ? Colors.white.withValues(alpha: opacity) : null,
-              width: width,
-              height: height,
-              alignment: alignment,
-              errorBuilder: (_, e, st) =>
-                  generatePlaceholder(error: e, stackTrace: st),
-              semanticLabel: semanticLabel,
-              cacheWidth: memCacheWidth,
-              cacheHeight: memCacheHeight,
-            );
-          }
-        },
-      );
-    } else {
-      // Check if file exists first
-      final file = File(path!);
-      if (!file.existsSync()) {
-        return generatePlaceholder(error: 'File not found');
-      }
-
-      return Image.file(
-        file,
-        colorBlendMode: opacity > 0 ? BlendMode.modulate : null,
-        color: opacity > 0 ? Colors.white.withValues(alpha: opacity) : null,
-        fit: fit ?? boxFit,
-        width: width,
-        height: height,
-        alignment: alignment,
-        errorBuilder: (context, e, s) =>
-            generatePlaceholder(error: e, stackTrace: s),
-        semanticLabel: semanticLabel,
-        cacheWidth: memCacheWidth,
-        cacheHeight: memCacheHeight,
-      );
+      return _failedImage('Failed to generate thumbnail');
     }
+    if (_isSvg(path)) {
+      final theme =
+          svgTheme ?? DefaultSvgTheme.of(context)?.theme ?? const SvgTheme();
+      return _svgPicture(context, (path, theme), () => readSvgFile(path));
+    }
+    return _rasterImage(
+      fileImageProvider(path, scale),
+      cacheWidth: memCacheWidth,
+    );
   }
 
-  /// Generate widget for network image
-  Widget _generateNetworkImage(BuildContext context) {
+  Widget _generateNetworkImage(BuildContext context, String? user) {
     final imageUrl = generateUrl();
-    if (imageUrl.isEmpty) {
-      return generatePlaceholder(error: 'Invalid URL', isLoading: false);
+    if (imageUrl.isEmpty) return _failedImage('Invalid URL');
+
+    final uri = Uri.parse(imageUrl);
+    final userScope =
+        isPrivateImage && cacheKey == null && (user?.isNotEmpty ?? false)
+        ? user
+        : null;
+    if (_isSvg(uri.path)) {
+      final requestHeaders = Map<String, String>.unmodifiable(
+        headers ?? const {},
+      );
+      final source = networkSvgCacheKey(
+        context,
+        imageUrl,
+        theme: svgTheme,
+        headers: headers,
+        cacheKey: cacheKey,
+        userScope: userScope,
+      );
+      return _svgPicture(context, source, () async {
+        final response = await http.get(uri, headers: requestHeaders);
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          throw http.ClientException(
+            'Image request failed with status ${response.statusCode}',
+            uri,
+          );
+        }
+        return response.bodyBytes;
+      });
     }
 
-    if (isSVG || imageUrl.endsWith('.svg')) {
-      return SvgPicture.network(
-        imageUrl,
-        fit: fit ?? boxFit ?? BoxFit.contain,
-        theme: svgTheme,
-        width: width,
-        height: height,
-        alignment: alignment,
-        headers: headers,
-        colorFilter: opacity > 0
-            ? ColorFilter.mode(
-                Colors.white.withValues(alpha: opacity),
-                BlendMode.modulate,
-              )
-            : svgColor != null
-                ? ColorFilter.mode(svgColor!, BlendMode.srcIn)
-                : null,
-        placeholderBuilder:
-            placeHolderEnabled ? (_) => generatePlaceholder() : null,
-        semanticsLabel: semanticLabel,
-      );
-    } else {
-      return CachedNetworkImage(
-        fit: fit ?? boxFit,
-        cacheManager: cacheManager ?? imageCaches.getManager(cacheBucket),
-        width: width,
-        height: height,
-        imageUrl: imageUrl,
-        colorBlendMode: opacity > 0 ? BlendMode.modulate : blendMode,
-        color: opacity > 0 ? Colors.white.withValues(alpha: opacity) : null,
-        alignment: alignment.resolve(Directionality.of(context)),
-        errorWidget: (context, url, e) => generatePlaceholder(error: e),
-        placeholder:
-            placeHolderEnabled ? (context, url) => generatePlaceholder() : null,
-        placeholderFadeInDuration:
-            placeHolderEnabled ? fadeInDuration : Duration.zero,
-        fadeInDuration: fadeInDuration,
-        fadeOutDuration: fadeOutDuration,
-        fadeInCurve: fadeInCurve,
-        fadeOutCurve: fadeOutCurve,
-        cacheKey: cacheKey ??
-            imageCaches.buildCacheKey(imageUrl, isPrivate: isPrivateImage),
-        memCacheWidth: memCacheWidth ?? _calculateMemCacheWidth(),
-        memCacheHeight: memCacheHeight,
-        maxWidthDiskCache: maxWidthDiskCache,
-        maxHeightDiskCache: maxHeightDiskCache,
-        progressIndicatorBuilder: progressIndicatorBuilder,
-        httpHeaders: headers,
-        errorListener: onError,
-        useOldImageOnUrlChange: useOldImageOnUrlChange,
-        filterQuality: filterQuality,
-        repeat: repeat,
-        matchTextDirection: matchTextDirection,
-      );
-    }
+    final manager = cacheManager ?? imageCaches.getManager(cacheBucket);
+    final key =
+        cacheKey ??
+        imageCaches.buildCacheKey(imageUrl, isPrivate: isPrivateImage);
+    final cacheWidth = memCacheWidth ?? _calculateMemCacheWidth();
+    final useHttp = usesHttpImageLoader(
+      isPrivate: isPrivateImage,
+      userId: user,
+      cacheKey: cacheKey,
+      headers: headers,
+      hasCustomManager: cacheManager != null,
+    );
+    final managed = kIsWeb && useHttp
+        ? ManagedWebImageProvider(
+            imageUrl,
+            cacheManager: manager,
+            cacheKey: key,
+            headers: headers,
+            maxWidth: maxWidthDiskCache,
+            maxHeight: maxHeightDiskCache,
+            scale: scale,
+            memCacheWidth: cacheWidth,
+            memCacheHeight: memCacheHeight,
+          )
+        : null;
+    final ImageProvider<Object> provider =
+        managed ??
+        CachedNetworkImageProvider(
+          imageUrl,
+          cacheManager: manager,
+          cacheKey: key,
+          headers: headers,
+          maxWidth: maxWidthDiskCache,
+          maxHeight: maxHeightDiskCache,
+          scale: scale,
+          imageRenderMethodForWeb: useHttp ? .HttpGet : .HtmlImage,
+        );
+    return _NetworkRaster(
+      key: userScope == null ? null : ValueKey(userScope),
+      view: this,
+      provider: provider,
+      cacheWidth: cacheWidth,
+      sizedProvider: managed != null,
+    );
   }
 
   /// Calculate optimal memory cache width based on widget width.
@@ -905,18 +1003,16 @@ class ImageView extends StatelessWidget {
 
     // Determine image source
     if (path != null) {
-      image = _generatePathImage(context);
+      image = _generatePathImage(context, path!);
     } else if (asset != null) {
-      image = _generateAssetImage(context);
-    } else {
-      image = _generateNetworkImage(context);
-    }
-
-    // Apply frame builder if provided
-    if (frameBuilder != null) {
-      image = Builder(
-        builder: (context) => frameBuilder!(context, image, 0, true),
+      image = _generateAssetImage(context, asset!);
+    } else if (isPrivateImage && cacheKey == null) {
+      image = ValueListenableBuilder<String?>(
+        valueListenable: activeCacheUserId,
+        builder: (context, user, _) => _generateNetworkImage(context, user),
       );
+    } else {
+      image = _generateNetworkImage(context, null);
     }
 
     // Apply background color if specified
@@ -996,4 +1092,368 @@ class ImageView extends StatelessWidget {
 
     return image;
   }
+}
+
+class _NetworkRaster extends StatefulWidget {
+  const _NetworkRaster({
+    super.key,
+    required this.view,
+    required this.provider,
+    required this.cacheWidth,
+    required this.sizedProvider,
+  });
+  final ImageView view;
+  final ImageProvider<Object> provider;
+  final int? cacheWidth;
+  final bool sizedProvider;
+
+  Object get memoryIdentity => (provider, cacheWidth, view.memCacheHeight);
+
+  @override
+  State<_NetworkRaster> createState() => _NetworkRasterState();
+}
+
+class _NetworkRasterState extends State<_NetworkRaster> {
+  late ImageProvider<Object> _provider;
+  late String _startedUrl;
+  Object _request = Object();
+  Key _presentation = UniqueKey();
+  bool _hasPixels = false;
+  bool _failed = false;
+  bool _retryScheduled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _provider = widget.provider;
+    _startedUrl = widget.view.url!;
+  }
+
+  bool get _gapless =>
+      widget.view.gaplessPlayback || widget.view.useOldImageOnUrlChange;
+
+  void _startCurrentRequest() {
+    if (!_gapless || !_hasPixels || _failed) {
+      _presentation = UniqueKey();
+      _hasPixels = false;
+    }
+    _provider = widget.provider;
+    _startedUrl = widget.view.url!;
+    _request = Object();
+    _failed = false;
+    _retryScheduled = false;
+  }
+
+  @override
+  void didUpdateWidget(_NetworkRaster oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.memoryIdentity != widget.memoryIdentity ||
+        (_failed && _startedUrl != widget.view.url)) {
+      _startCurrentRequest();
+    }
+  }
+
+  Widget _error(Object request, Object error, StackTrace? stack) {
+    final view = widget.view;
+    if (!identical(request, _request)) return view.generatePlaceholder();
+    _hasPixels = false;
+    _failed = true;
+    if (_startedUrl != view.url) {
+      // The resource key stayed the same while its signed URL changed. Reuse a
+      // successful shared stream, but retry its failure with the current URL.
+      if (!_retryScheduled) {
+        _retryScheduled = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && identical(request, _request)) {
+            setState(_startCurrentRequest);
+          }
+        });
+      }
+      return view.generatePlaceholder();
+    }
+    return view._failedImage(
+      error,
+      stack,
+      () =>
+          mounted &&
+          identical(request, _request) &&
+          _startedUrl == widget.view.url,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final view = widget.view;
+    final request = _request;
+    void frameReady() {
+      if (identical(request, _request)) {
+        _hasPixels = true;
+        _failed = false;
+      }
+    }
+
+    Widget reportFailure(
+      BuildContext context,
+      Object error,
+      StackTrace? stack,
+    ) => _error(request, error, stack);
+    final progressBuilder = view.progressIndicatorBuilder;
+    Widget progress(BuildContext context, ImageChunkEvent? event) =>
+        progressBuilder!(
+          context,
+          view.url!,
+          DownloadProgress(
+            view.url!,
+            event?.expectedTotalBytes,
+            event?.cumulativeBytesLoaded ?? 0,
+          ),
+        );
+
+    if (view.frameBuilder != null) {
+      return view._rasterImage(
+        _provider,
+        scopeKey: _presentation,
+        cacheWidth: widget.cacheWidth,
+        sizedProvider: widget.sizedProvider,
+        progressBuilder: progressBuilder == null ? null : progress,
+        onFrame: frameReady,
+        errorBuilder: reportFailure,
+      );
+    }
+    final reduced = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final image = OctoImage(
+      key: _presentation,
+      image: _provider,
+      imageBuilder: (_, child) {
+        frameReady();
+        return child;
+      },
+      fit: view.fit ?? view.boxFit,
+      width: view.width,
+      height: view.height,
+      alignment: view.alignment,
+      repeat: view.repeat,
+      matchTextDirection: view.matchTextDirection,
+      color: view.opacity > 0
+          ? Colors.white.withValues(alpha: view.opacity)
+          : null,
+      colorBlendMode: view.opacity > 0 ? BlendMode.modulate : view.blendMode,
+      filterQuality: view.filterQuality,
+      memCacheWidth: widget.sizedProvider ? null : widget.cacheWidth,
+      memCacheHeight: widget.sizedProvider ? null : view.memCacheHeight,
+      // An empty placeholder still enables the configured image fade.
+      placeholderBuilder: progressBuilder == null
+          ? (_) => view.generatePlaceholder()
+          : null,
+      progressIndicatorBuilder: progressBuilder == null ? null : progress,
+      errorBuilder: reportFailure,
+      placeholderFadeInDuration: view.placeHolderEnabled && !reduced
+          ? view.fadeInDuration
+          : Duration.zero,
+      fadeInDuration: reduced ? Duration.zero : view.fadeInDuration,
+      fadeOutDuration: reduced ? Duration.zero : view.fadeOutDuration,
+      fadeInCurve: view.fadeInCurve,
+      fadeOutCurve: view.fadeOutCurve,
+      gaplessPlayback: _gapless,
+    );
+    return view.semanticLabel == null
+        ? image
+        : Semantics(image: true, label: view.semanticLabel, child: image);
+  }
+}
+
+class _RasterImage extends StatefulWidget {
+  const _RasterImage({
+    super.key,
+    required this.view,
+    required this.request,
+    required this.source,
+    required this.progressBuilder,
+    required this.errorBuilder,
+    required this.onFrame,
+  });
+  final ImageView view;
+  final Object request;
+  final ImageProvider<Object> source;
+  final OctoProgressIndicatorBuilder? progressBuilder;
+  final ImageErrorWidgetBuilder? errorBuilder;
+  final VoidCallback? onFrame;
+
+  @override
+  State<_RasterImage> createState() => _RasterImageState();
+}
+
+class _RasterImageState extends State<_RasterImage> {
+  bool _hasPixels = false;
+  Key _streamKey = UniqueKey();
+
+  bool get _gapless =>
+      widget.view.gaplessPlayback ||
+      (widget.view.path == null &&
+          widget.view.asset == null &&
+          widget.view.useOldImageOnUrlChange);
+
+  @override
+  void didUpdateWidget(_RasterImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.request != widget.request && (!_gapless || !_hasPixels)) {
+      // Image can retain its last exception until the new stream emits an event.
+      // Only an actual decoded frame should survive a gapless replacement.
+      _streamKey = UniqueKey();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final view = widget.view;
+    final progressBuilder = widget.progressBuilder;
+    final gapless = _gapless;
+    int? frame;
+    var synchronous = false;
+
+    Widget present(
+      BuildContext context,
+      Widget child, [
+      ImageChunkEvent? progress,
+    ]) {
+      if (frame != null) {
+        _hasPixels = true;
+        widget.onFrame?.call();
+      } else if (!gapless || !_hasPixels) {
+        _hasPixels = false;
+        if (progressBuilder != null) {
+          child = progressBuilder(context, progress);
+        } else if (view.placeHolderEnabled) {
+          child = view.generatePlaceholder();
+        }
+      }
+      return view.frameBuilder?.call(context, child, frame, synchronous) ??
+          child;
+    }
+
+    return Image(
+      key: _streamKey,
+      image: widget.source,
+      width: view.width,
+      height: view.height,
+      fit: view.fit ?? view.boxFit,
+      alignment: view.alignment,
+      colorBlendMode: view.opacity > 0 ? BlendMode.modulate : view.blendMode,
+      color: view.opacity > 0
+          ? Colors.white.withValues(alpha: view.opacity)
+          : null,
+      // Image runs its frame builder immediately before its loading builder.
+      // The latter can then present the same frame alongside its current chunk.
+      frameBuilder: (context, child, index, loadedSynchronously) {
+        frame = index;
+        synchronous = loadedSynchronously;
+        return progressBuilder == null ? present(context, child) : child;
+      },
+      loadingBuilder: progressBuilder == null ? null : present,
+      errorBuilder: (context, error, stackTrace) {
+        _hasPixels = false;
+        return widget.errorBuilder?.call(context, error, stackTrace) ??
+            view._failedImage(error, stackTrace);
+      },
+      semanticLabel: view.semanticLabel,
+      gaplessPlayback: gapless,
+      centerSlice: view.centerSlice,
+      repeat: view.repeat,
+      matchTextDirection: view.matchTextDirection,
+      isAntiAlias: view.isAntiAlias,
+      filterQuality: view.filterQuality,
+    );
+  }
+}
+
+class _ImageLoadError extends StatefulWidget {
+  const _ImageLoadError({
+    required super.key,
+    required this.error,
+    required this.onError,
+    required this.child,
+  });
+  final Object error;
+  final ValueChanged<Object> onError;
+  final Widget child;
+
+  @override
+  State<_ImageLoadError> createState() => _ImageLoadErrorState();
+}
+
+class _ImageLoadErrorState extends State<_ImageLoadError> {
+  @override
+  void initState() {
+    super.initState();
+    _report();
+  }
+
+  @override
+  void didUpdateWidget(_ImageLoadError oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.error, oldWidget.error)) _report();
+  }
+
+  void _report() {
+    final error = widget.error;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && identical(error, widget.error)) widget.onError(error);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
+class _PreparedSvg extends StatefulWidget {
+  const _PreparedSvg({
+    required this.source,
+    required this.theme,
+    required this.read,
+    required this.builder,
+  });
+  final Object source;
+  final SvgTheme theme;
+  final Future<Uint8List> Function() read;
+  final AsyncWidgetBuilder<ByteData> builder;
+
+  @override
+  State<_PreparedSvg> createState() => _PreparedSvgState();
+}
+
+class _PreparedSvgState extends State<_PreparedSvg> {
+  late Future<ByteData> _data = _load();
+
+  Future<ByteData> _load() =>
+      loadSvgBytes(widget.source, widget.theme, widget.read);
+
+  @override
+  void didUpdateWidget(_PreparedSvg oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.source != widget.source) _data = _load();
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<ByteData>(
+    key: ObjectKey(_data),
+    future: _data,
+    builder: widget.builder,
+  );
+}
+
+class _CompiledSvg extends BytesLoader {
+  const _CompiledSvg(this.data);
+  final ByteData data;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _CompiledSvg && identical(data, other.data);
+
+  @override
+  int get hashCode => identityHashCode(data);
+
+  @override
+  Object cacheKey(BuildContext? context) => data;
+  @override
+  Future<ByteData> loadBytes(BuildContext? context) => SynchronousFuture(data);
 }

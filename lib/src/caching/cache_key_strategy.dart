@@ -54,8 +54,10 @@ abstract final class CacheKeyBuilder {
   /// **Behavior:**
   /// *   Parses the URL.
   /// *   Removes params like `token`, `alt`, `x-amz-*`.
-  /// *   Sorts remaining params alphabetically (deterministic key).
+  /// *   Sorts remaining parameter names, preserving repeated values in order.
   /// *   Returns the cleaned URL string.
+  ///
+  /// A query with non-UTF-8 bytes keeps the original URL as its key.
   ///
   /// Example:
   /// ```dart
@@ -66,10 +68,16 @@ abstract final class CacheKeyBuilder {
   /// ```
   static String normalizeUrl(String url) {
     final uri = Uri.tryParse(url);
-    if (uri == null || uri.queryParameters.isEmpty) return url;
+    if (uri == null || !uri.hasQuery || uri.query.isEmpty) return url;
 
-    // Create a mutable copy of the parameters
-    final cleanParams = Map<String, String>.from(uri.queryParameters);
+    // Ordered values can describe a sequence of image transformations.
+    final Map<String, List<String>> cleanParams;
+    try {
+      cleanParams = Map.of(uri.queryParametersAll);
+    } on FormatException {
+      // Decoding with a different encoding could merge distinct URLs.
+      return url;
+    }
 
     // Explicitly remove volatile keys
     cleanParams.removeWhere((key, value) {
@@ -80,9 +88,6 @@ abstract final class CacheKeyBuilder {
       if (lowerKey.startsWith('x-amz-')) return true;
       return false;
     });
-
-    // NOTE: We REMOVED the early return optimization here to ensure deterministic sorting.
-    // Even if no volatile params were removed, we must sort the remaining params.
 
     // If all params were removed, return URL without query
     if (cleanParams.isEmpty) {
@@ -98,7 +103,7 @@ abstract final class CacheKeyBuilder {
 
     // Sort keys for deterministic output
     final sortedKeys = cleanParams.keys.toList()..sort();
-    final sorted = <String, String>{
+    final sorted = <String, List<String>>{
       for (final k in sortedKeys) k: cleanParams[k]!,
     };
 

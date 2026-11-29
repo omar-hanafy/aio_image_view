@@ -14,6 +14,7 @@ library;
 ///   - If probe succeeds: Circuit closes (resets)
 ///   - If probe fails: Circuit re-opens immediately
 class HostCircuitBreaker {
+  /// Opens after [failureThreshold] failures and permits a probe after [resetDuration].
   HostCircuitBreaker({
     this.failureThreshold = 5,
     this.resetDuration = const Duration(seconds: 30),
@@ -113,19 +114,18 @@ class HostCircuitBreaker {
   }
 
   /// Get current state for debugging.
-  Map<String,
-          ({int failures, bool isOpen, bool isHalfOpen, bool probeInFlight})>
-      get debugState {
+  Map<
+    String,
+    ({int failures, bool isOpen, bool isHalfOpen, bool probeInFlight})
+  >
+  get debugState {
     return _states.map(
-      (host, state) => MapEntry(
-        host,
-        (
-          failures: state.consecutiveFailures,
-          isOpen: state.isOpen,
-          isHalfOpen: state.isHalfOpen,
-          probeInFlight: state.probeInFlight,
-        ),
-      ),
+      (host, state) => MapEntry(host, (
+        failures: state.consecutiveFailures,
+        isOpen: state.isOpen,
+        isHalfOpen: state.isHalfOpen,
+        probeInFlight: state.probeInFlight,
+      )),
     );
   }
 }

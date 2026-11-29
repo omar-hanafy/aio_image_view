@@ -1,143 +1,82 @@
-import 'dart:io';
+/// @docImport 'package:aio_image_view/src/aio_image_view.dart';
+library;
 
+import 'dart:async';
+import 'dart:io' show Platform;
+
+import 'package:aio_image_view/src/caching/browser_cache_manager.dart';
 import 'package:aio_image_view/src/caching/cache_config.dart';
-import 'package:cached_network_image/cached_network_image.dart';
-import 'package:flutter/painting.dart';
+import 'package:aio_image_view/src/caching/cache_directory_cleanup.dart';
 import 'package:aio_image_view/src/caching/cache_key_strategy.dart';
 import 'package:aio_image_view/src/caching/cache_metrics.dart';
+import 'package:aio_image_view/src/caching/cache_user.dart';
+import 'package:aio_image_view/src/caching/cache_write_barrier.dart';
 import 'package:aio_image_view/src/caching/circuit_breaker.dart';
+import 'package:aio_image_view/src/caching/managed_web_image_provider.dart';
 import 'package:aio_image_view/src/caching/persistent_file_system.dart';
 import 'package:aio_image_view/src/caching/resilient_file_service.dart';
+import 'package:aio_image_view/src/caching/web_image_loader.dart';
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/painting.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
-import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 
-/// The central command center for the application's image caching system.
+/// Cache managers and user-scoped keys for the application's image buckets.
 ///
-/// **Role:**
-/// [ImageCacheRegistry] acts as a factory and manager for [CacheManager] instances,
-/// ensuring that each category of image (avatar, content, icon) is treated according
-/// to its specific retention and resilience policy.
+/// Each [ImageCacheBucket] has its own manager and retention policy,
+/// defined in [CacheBucketConfig.configs].
+/// The managers share a [HostCircuitBreaker] for network retries. On native
+/// platforms, avatars and icons use Application Support and other buckets use
+/// temporary storage. On the web, each manager keeps its files in memory.
 ///
-/// **Key Responsibilities:**
-/// 1.  **Multi-Bucket Management:** Lazily creates and retrieves specialized cache managers.
-/// 2.  **Security Scope:** Manages the current `userId` to salt cache keys for private images.
-/// 3.  **Resilience Orchestration:** Shares a single [HostCircuitBreaker] across all buckets
-///     to prevent retry storms on bad networks.
-/// 4.  **Maintenance:** Prunes old cache versions to prevent disk bloat.
+/// Initialize the registry at startup and update the user when the session
+/// changes.
 ///
-/// ## Usage
-///
-/// ### Initialization (in `main.dart`)
 /// ```dart
-/// void main() async {
-///   // ...
-///   imageCaches.initialize(
-///     userId: authService.currentUserId,
-///     metricsCallback: kDebugMode ? debugMetricsCallback : null,
-///   );
-///   runApp(MyApp());
-/// }
-/// ```
+/// imageCaches.initialize(userId: signedInUserId);
+/// final provider = imageCaches.providerFor(url, bucket: ImageCacheBucket.avatar);
 ///
-/// ### Accessing Managers
-/// ```dart
-/// CachedNetworkImage(
-///   imageUrl: 'https://example.com/avatar.jpg',
-///   cacheManager: imageCaches.avatar, // Uses long-lived, persistent storage
-/// )
-/// ```
-///
-/// ### Managing Session State
-/// ```dart
-/// // On Logout
-/// await imageCaches.clearUserCaches(); // Wipes private data
-/// imageCaches.setUserId(null); // Resets scope
+/// // On logout
+/// await imageCaches.clearUserCaches();
+/// imageCaches.setUserId(null);
 /// ```
 class ImageCacheRegistry {
   ImageCacheRegistry._();
 
+  /// The registry used by [ImageView] and [imageCaches].
   static final ImageCacheRegistry instance = ImageCacheRegistry._();
 
   final Map<ImageCacheBucket, CacheManager> _managers = {};
   final HostCircuitBreaker _circuitBreaker = HostCircuitBreaker();
 
   CacheMetricsCallback? _metricsCallback;
-  String? _currentUserId;
   bool _initialized = false;
 
-  /// Initializes the registry with global configuration.
+  /// Sets the current [userId] and the [metricsCallback] for new managers.
   ///
-  /// Call this once at app startup before any images are displayed.
-  ///
-  /// *   [metricsCallback]: Optional callback to receive performance/error events for debugging.
-  /// *   [userId]: The ID of the currently logged-in user (if any).
+  /// On native platforms, this also starts background cleanup of older cache
+  /// directories owned by these buckets.
   void initialize({CacheMetricsCallback? metricsCallback, String? userId}) {
     _metricsCallback = metricsCallback;
-    _currentUserId = userId;
     _initialized = true;
-    _pruneOldVersions();
-  }
-
-  /// Removes obsolete cache directories from previous versions of the app.
-  ///
-  /// **Why:** Prevents "ghost" cache files from filling up the user's storage
-  /// after we update [CacheBucketConfig.key] (e.g., migrating from `v1` to `v2`).
-  Future<void> _pruneOldVersions() async {
-    try {
-      final baseDir = await getApplicationSupportDirectory();
-      final tempDir = await getTemporaryDirectory();
-
-      final dirsToCheck = [baseDir, tempDir];
-
-      for (final dir in dirsToCheck) {
-        if (!dir.existsSync()) continue;
-
-        await for (final entity in dir.list()) {
-          if (entity is Directory) {
-            final name = p.basename(entity.path);
-
-            // Check if this directory matches any bucket prefix but is NOT the current key
-            for (final config in CacheBucketConfig.configs.values) {
-              final currentKey = config.key;
-              // We assume keys follow 'name-vN' pattern.
-              // We want to find 'name-v' where the version suffix differs.
-              if (!currentKey.contains('-v')) continue;
-
-              final prefix = currentKey.substring(
-                0,
-                currentKey.lastIndexOf('-v') + 2,
-              ); // '...-v'
-
-              if (name.startsWith(prefix) && name != currentKey) {
-                // It's an old version (e.g. img-avatar-v0 vs img-avatar-v1)
-                try {
-                  await entity.delete(recursive: true);
-                } catch (_) {
-                  // Ignore cleanup errors
-                }
-              }
-            }
-          }
-        }
-      }
-    } catch (_) {
-      // Ignore root directory access errors
-    }
+    activeCacheUserId.value = userId;
+    if (!kIsWeb) unawaited(pruneOldCacheDirectories(Platform.operatingSystem));
   }
 
   /// Sets the current user context.
   ///
   /// Call this immediately after a successful login.
   /// Future calls to [buildCacheKey] with `isPrivate: true` will use this ID.
+  // Existing callers can pass this public method as a session callback.
+  // ignore: use_setters_to_change_properties
   void setUserId(String? userId) {
-    _currentUserId = userId;
+    activeCacheUserId.value = userId;
   }
 
   /// The currently active user ID.
   ///
   /// Returns `null` if no user is logged in.
-  String? get currentUserId => _currentUserId;
+  String? get currentUserId => activeCacheUserId.value;
 
   /// Whether [initialize] has been called.
   bool get isInitialized => _initialized;
@@ -150,58 +89,25 @@ class ImageCacheRegistry {
     return _managers.putIfAbsent(bucket, () => _createManager(bucket));
   }
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // Convenience accessors
-  // ─────────────────────────────────────────────────────────────────────────
-
-  /// Cache manager optimized for user avatars.
-  ///
-  /// Characteristics:
-  /// *   **Storage:** Persistent (Application Support).
-  /// *   **Retention:** High (180 days).
-  /// *   **Freshness:** 12 hours min, 30 days max.
+  /// The avatar manager, backed by Application Support on native platforms.
   CacheManager get avatar => getManager(ImageCacheBucket.avatar);
 
-  /// Cache manager optimized for list/grid thumbnails.
-  ///
-  /// Characteristics:
-  /// *   **Storage:** Temporary (Cache).
-  /// *   **Retention:** Medium (60 days).
-  /// *   **Concurrency:** High (6 concurrent downloads).
+  /// The manager for list and grid thumbnails, with up to six concurrent downloads.
   CacheManager get thumbnail => getManager(ImageCacheBucket.thumbnail);
 
-  /// Cache manager optimized for standard content (feed images).
-  ///
-  /// Characteristics:
-  /// *   **Storage:** Temporary (Cache).
-  /// *   **Retention:** Low/Medium (30 days).
+  /// The manager for feed and other general-purpose images.
   CacheManager get content => getManager(ImageCacheBucket.content);
 
-  /// Cache manager optimized for app icons and static assets.
-  ///
-  /// Characteristics:
-  /// *   **Storage:** Persistent (Application Support).
-  /// *   **Retention:** Very High (365 days).
+  /// The icon manager, backed by Application Support on native platforms.
   CacheManager get icon => getManager(ImageCacheBucket.icon);
 
-  /// Cache manager optimized for large hero banners.
-  ///
-  /// Characteristics:
-  /// *   **Storage:** Temporary (Cache).
-  /// *   **Concurrency:** Low (2 concurrent downloads).
+  /// The manager for large hero images and banners, with up to two concurrent downloads.
   CacheManager get banner => getManager(ImageCacheBucket.banner);
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // Cache key building
-  // ─────────────────────────────────────────────────────────────────────────
-
-  /// Generates a standardized cache key for a given URL.
+  /// The cache key for [url] when using a manager directly.
   ///
-  /// **Features:**
-  /// *   **Normalization:** Removes volatile query params (tokens, timestamps).
-  /// *   **Scoping:** Prefixes the key with [currentUserId] if [isPrivate] is true.
-  ///
-  /// Use this when manually interacting with the cache manager.
+  /// [explicitKey] takes precedence. Otherwise, volatile query parameters are
+  /// removed and a nonempty [currentUserId] prefixes private keys.
   String buildCacheKey(
     String url, {
     String? explicitKey,
@@ -210,80 +116,90 @@ class ImageCacheRegistry {
     return CacheKeyBuilder.build(
       url,
       explicitKey: explicitKey,
-      userId: _currentUserId,
+      userId: currentUserId,
       isPrivate: isPrivate,
     );
   }
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // Image providers
-  // ─────────────────────────────────────────────────────────────────────────
-
-  /// Creates an [ImageProvider] backed by the same bucket manager and cache
-  /// key strategy as [ImageView], so bytes are shared with widget rendering.
+  /// A network image provider using the same [bucket] and key as [ImageView].
   ///
-  /// Use this for `precacheImage`, `DecorationImage`, and other API surfaces
-  /// that require a provider instead of a widget:
+  /// [cacheKey] overrides the generated key. Otherwise, [buildCacheKey]
+  /// normalizes the URL. The generated key includes the current user ID when
+  /// [isPrivate] is true. By default, only the avatar bucket uses user-scoped
+  /// keys, matching [ImageView.isPrivateImage].
+  ///
+  /// [maxWidth] and [maxHeight] bound disk-cached variants on native platforms.
+  /// On the web, generated user-scoped keys use the bucket's HTTP loader.
+  /// Cross-origin requests on that path require the image origin to allow
+  /// CORS. Other URLs use the browser's image loader.
   ///
   /// ```dart
   /// await precacheImage(
-  ///   imageCaches.providerFor(url, bucket: ImageCacheBucket.content),
+  ///   imageCaches.providerFor(url, bucket: ImageCacheBucket.avatar),
   ///   context,
   /// );
   /// ```
-  ///
-  /// *   [bucket]: Selects the cache manager. Defaults to
-  ///     [ImageCacheBucket.content].
-  /// *   [cacheKey]: Explicit override; when null the key comes from
-  ///     [buildCacheKey] (volatile params stripped, deterministic).
-  /// *   [isPrivate]: Scopes the generated key to the current user ID, same
-  ///     semantics as [ImageView.isPrivateImage].
-  /// *   [maxWidth] / [maxHeight]: Optional disk-cache resize bounds, matching
-  ///     `CachedNetworkImage.maxWidthDiskCache` / `maxHeightDiskCache`.
-  ImageProvider providerFor(
+  ImageProvider<Object> providerFor(
     String url, {
     ImageCacheBucket bucket = ImageCacheBucket.content,
     String? cacheKey,
-    bool isPrivate = false,
+    covariant bool? isPrivate,
     int? maxWidth,
     int? maxHeight,
   }) {
+    final isPrivateImage = isPrivate ?? (bucket == ImageCacheBucket.avatar);
+    final useHttp = usesHttpImageLoader(
+      isPrivate: isPrivateImage,
+      userId: currentUserId,
+      cacheKey: cacheKey,
+    );
+    final manager = getManager(bucket);
+    final key = buildCacheKey(
+      url,
+      explicitKey: cacheKey,
+      isPrivate: isPrivateImage,
+    );
+    if (kIsWeb && useHttp) {
+      return ManagedWebImageProvider(
+        url,
+        cacheManager: manager,
+        cacheKey: key,
+        maxWidth: maxWidth,
+        maxHeight: maxHeight,
+      );
+    }
     return CachedNetworkImageProvider(
       url,
-      cacheManager: getManager(bucket),
-      cacheKey: buildCacheKey(url, explicitKey: cacheKey, isPrivate: isPrivate),
+      cacheManager: manager,
+      cacheKey: key,
+      imageRenderMethodForWeb: useHttp ? .HttpGet : .HtmlImage,
       maxWidth: maxWidth,
       maxHeight: maxHeight,
     );
   }
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // Cache management
-  // ─────────────────────────────────────────────────────────────────────────
-
-  /// Wipes all data from ALL cache buckets.
+  /// Clears files from every bucket and resets all circuit breakers.
   ///
-  /// **Warning:** This is a destructive operation that removes persistent assets
-  /// like icons and avatars. Use [clear] or [clearUserCaches] for more targeted cleanup.
+  /// Use [clear] or [clearUserCaches] to select which buckets to clear.
   Future<void> clearAll() async {
-    for (final bucket in ImageCacheBucket.values) {
-      await getManager(bucket).emptyCache();
-    }
+    await Future.wait(ImageCacheBucket.values.map(clear));
     _circuitBreaker.resetAll();
   }
 
-  /// Wipes all data from a specific bucket.
+  /// Clears the files managed by [bucket].
   Future<void> clear(ImageCacheBucket bucket) async {
     await getManager(bucket).emptyCache();
   }
 
-  /// Wipes all user-scoped private data.
+  /// Clears the avatar and content buckets, for example on logout.
   ///
-  /// **Use Case:** Call this on logout to ensure strict data isolation between users.
-  /// Clears the [ImageCacheBucket.avatar] and [ImageCacheBucket.content] buckets.
+  /// This includes shared files in those buckets. Call [setUserId] to switch
+  /// or end the current session.
   Future<void> clearUserCaches() async {
-    await clear(ImageCacheBucket.avatar);
-    await clear(ImageCacheBucket.content);
+    await Future.wait([
+      clear(ImageCacheBucket.avatar),
+      clear(ImageCacheBucket.content),
+    ]);
   }
 
   /// Resets the network failure counters for all hosts.
@@ -298,33 +214,31 @@ class ImageCacheRegistry {
   /// Returns a snapshot of the circuit breaker's internal state.
   ///
   /// Useful for debugging network resilience logic.
-  Map<String,
-          ({int failures, bool isOpen, bool isHalfOpen, bool probeInFlight})>
-      get circuitBreakerState => _circuitBreaker.debugState;
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // Private helpers
-  // ─────────────────────────────────────────────────────────────────────────
+  Map<
+    String,
+    ({int failures, bool isOpen, bool isHalfOpen, bool probeInFlight})
+  >
+  get circuitBreakerState => _circuitBreaker.debugState;
 
   CacheManager _createManager(ImageCacheBucket bucket) {
     final config = CacheBucketConfig.configs[bucket]!;
-
-    // Use Persistent storage for Avatars/Icons, Temp for others
-    final fileSystem = switch (bucket) {
+    final service = ResilientFileService(
+      config: config,
+      circuitBreaker: _circuitBreaker,
+      metricsCallback: _metricsCallback,
+    );
+    if (kIsWeb) return CacheWriteBarrier(BrowserCacheManager(config, service));
+    final files = switch (bucket) {
       ImageCacheBucket.avatar ||
-      ImageCacheBucket.icon =>
-        PersistentIOFileSystem(config.key),
+      ImageCacheBucket.icon => PersistentIOFileSystem(config.key),
       _ => IOFileSystem(config.key),
     };
-
-    return _BucketCacheManager(
-      config: config,
-      fileService: ResilientFileService(
+    return CacheWriteBarrier(
+      _BucketCacheManager(
         config: config,
-        circuitBreaker: _circuitBreaker,
-        metricsCallback: _metricsCallback,
+        fileService: service,
+        fileSystem: files,
       ),
-      fileSystem: fileSystem,
     );
   }
 }
@@ -334,21 +248,23 @@ class ImageCacheRegistry {
 /// The [ImageCacheManager] mixin enables disk-cached resized variants,
 /// which is required for `maxWidthDiskCache`/`maxHeightDiskCache` to work
 /// in [CachedNetworkImage].
-class _BucketCacheManager extends CacheManager with ImageCacheManager {
+class _BucketCacheManager extends CacheManager
+    with ImageCacheManager, TrackedCacheStreams {
   _BucketCacheManager({
     required CacheBucketConfig config,
     required FileService fileService,
     required FileSystem fileSystem,
   }) : super(
-          Config(
-            config.key,
-            stalePeriod: config.stalePeriod,
-            maxNrOfCacheObjects: config.maxObjects,
-            // Removed JsonCacheInfoRepository to default to CacheObjectProvider (SQLite)
-            fileService: fileService,
-            fileSystem: fileSystem,
-          ),
-        );
+         trackCacheWrites(
+           Config(
+             config.key,
+             stalePeriod: config.stalePeriod,
+             maxNrOfCacheObjects: config.maxObjects,
+             fileService: fileService,
+             fileSystem: fileSystem,
+           ),
+         ),
+       );
 }
 
 /// Shorthand accessor for the global image cache registry.

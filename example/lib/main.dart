@@ -1,8 +1,8 @@
-import 'package:flutter/material.dart';
 import 'package:aio_image_view/aio_image_view.dart';
+import 'package:material_ui/material_ui.dart';
 
 void main() {
-  // Initialize the cache registry at startup
+  WidgetsFlutterBinding.ensureInitialized();
   imageCaches.initialize(metricsCallback: debugMetricsCallback);
   runApp(const MyApp());
 }
@@ -18,15 +18,23 @@ class MyApp extends StatelessWidget {
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.blue),
         useMaterial3: true,
       ),
-      home: const MyHomePage(title: 'AIO Image View Demo'),
+      home: MyHomePage(
+        title: 'AIO Image View Demo',
+        clearUserCaches: imageCaches.clearUserCaches,
+      ),
     );
   }
 }
 
 class MyHomePage extends StatefulWidget {
-  const MyHomePage({super.key, required this.title});
+  const MyHomePage({
+    super.key,
+    required this.title,
+    required this.clearUserCaches,
+  });
 
   final String title;
+  final Future<void> Function() clearUserCaches;
 
   @override
   State<MyHomePage> createState() => _MyHomePageState();
@@ -34,33 +42,48 @@ class MyHomePage extends StatefulWidget {
 
 class _MyHomePageState extends State<MyHomePage> {
   // Simulate a user ID for auth-scoped caching
-  final String _userId = 'user_123';
+  static const _userId = 'user_123';
   bool _isLoggedIn = true;
+  bool _isClearingCaches = false;
 
   @override
   void initState() {
     super.initState();
-    if (_isLoggedIn) {
-      imageCaches.setUserId(_userId);
-    }
+    imageCaches.setUserId(_userId);
   }
 
-  void _toggleLogin() {
+  Future<void> _toggleLogin() async {
+    if (_isClearingCaches) return;
+
+    if (!_isLoggedIn) {
+      imageCaches.setUserId(_userId);
+      setState(() => _isLoggedIn = true);
+      _showMessage('Logged in. Private images are scoped to $_userId.');
+      return;
+    }
+
+    setState(() => _isClearingCaches = true);
+    try {
+      await widget.clearUserCaches();
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _isClearingCaches = false);
+      _showMessage('Could not clear cached image files. Tap Logout to retry.');
+      return;
+    }
+    if (!mounted) return;
+    imageCaches.setUserId(null);
     setState(() {
-      _isLoggedIn = !_isLoggedIn;
-      if (_isLoggedIn) {
-        imageCaches.setUserId(_userId);
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Logged In: Cache scoped to user_123')),
-        );
-      } else {
-        imageCaches.clearUserCaches();
-        imageCaches.setUserId(null);
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Logged Out: User caches cleared')),
-        );
-      }
+      _isLoggedIn = false;
+      _isClearingCaches = false;
     });
+    _showMessage('Logged out. Avatar and content cache files cleared.');
+  }
+
+  void _showMessage(String message) {
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(content: Text(message)));
   }
 
   @override
@@ -72,7 +95,7 @@ class _MyHomePageState extends State<MyHomePage> {
         actions: [
           IconButton(
             icon: Icon(_isLoggedIn ? Icons.logout : Icons.login),
-            onPressed: _toggleLogin,
+            onPressed: _isClearingCaches ? null : _toggleLogin,
             tooltip: _isLoggedIn ? 'Logout' : 'Login',
           ),
         ],
@@ -99,32 +122,35 @@ class _MyHomePageState extends State<MyHomePage> {
 
             const SizedBox(height: 24),
             const _SectionHeader('Circular Avatar (User Scoped)'),
-            const Text(
-              'Try logging out to clear this cache.',
-              style: TextStyle(fontSize: 12, color: Colors.grey),
+            Text(
+              _isClearingCaches
+                  ? 'Clearing cached image files…'
+                  : _isLoggedIn
+                  ? 'Logging out clears files from the avatar and content caches.'
+                  : 'Log in to load the avatar.',
+              style: const TextStyle(fontSize: 12, color: Colors.grey),
             ),
             const SizedBox(height: 10),
-            Center(
-              child: ImageView(
-                // Using a random user image
-                url:
-                    'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=200&auto=format&fit=crop&q=60',
-                height: 100,
-                width: 100,
-                circular: true,
-                cacheBucket: ImageCacheBucket.avatar,
-                isPrivateImage: true, // Keys cache to current userId
-                fit: BoxFit.cover,
-                errorWidget: const Icon(Icons.person, size: 50),
+            if (_isLoggedIn && !_isClearingCaches)
+              const Center(
+                child: ImageView(
+                  url:
+                      'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=200&auto=format&fit=crop&q=60',
+                  height: 100,
+                  width: 100,
+                  circular: true,
+                  cacheBucket: ImageCacheBucket.avatar,
+                  fit: BoxFit.cover,
+                  errorWidget: Icon(Icons.person, size: 50),
+                ),
               ),
-            ),
 
             const SizedBox(height: 24),
-            const _SectionHeader('Error Handling & Circuit Breaker'),
+            const _SectionHeader('Network Error Fallback'),
             const SizedBox(height: 10),
             const Center(
               child: ImageView(
-                url: 'https://invalid-url-example.com/image.jpg',
+                url: 'https://images.example.invalid/missing.jpg',
                 height: 150,
                 width: 150,
                 radius: 8,
@@ -155,10 +181,13 @@ class _MyHomePageState extends State<MyHomePage> {
             const Center(
               child: ImageView(
                 url:
-                    'https://dev.w3.org/SVG/tools/svgweb/samples/svg-files/android.svg',
+                    'https://raw.githubusercontent.com/flutter/packages/flutter_svg-v2.3.0/'
+                    'third_party/packages/flutter_svg/example/assets/flutter_logo.svg',
                 height: 100,
                 width: 100,
                 isSVG: true,
+                semanticLabel: 'Flutter logo',
+                errorText: 'SVG unavailable',
               ),
             ),
           ],

@@ -1,5 +1,5 @@
-import 'package:flutter_test/flutter_test.dart';
 import 'package:aio_image_view/src/caching/circuit_breaker.dart';
+import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   group('HostCircuitBreaker', () {
