@@ -2,11 +2,12 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:flutter_cache_manager/flutter_cache_manager.dart';
-import 'package:http/http.dart' as http;
 import 'package:aio_image_view/src/caching/cache_config.dart';
 import 'package:aio_image_view/src/caching/cache_metrics.dart';
 import 'package:aio_image_view/src/caching/circuit_breaker.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter_cache_manager/flutter_cache_manager.dart';
+import 'package:http/http.dart' as http;
 import 'package:pool/pool.dart';
 
 /// A network transport layer designed for hostile network environments.
@@ -22,6 +23,7 @@ import 'package:pool/pool.dart';
 /// *   **Stale-if-Error:** If revalidation fails, returns the cached image instead of throwing.
 /// *   **Circuit Breaker Integration:** Fails fast if a host is down.
 class ResilientFileService extends FileService {
+  /// Fetches images using [config] for timeouts, retries, and concurrency.
   ResilientFileService({
     http.Client? httpClient,
     required this.config,
@@ -29,8 +31,8 @@ class ResilientFileService extends FileService {
     this.metricsCallback,
     this.userAgent = 'SaberApp/1.0 (Flutter)',
     Future<void> Function()? dnsProbe,
-  })  : _httpClient = httpClient ?? _sharedClient,
-        _dnsProbe = dnsProbe ?? _defaultDnsProbe {
+  }) : _httpClient = httpClient ?? _sharedClient,
+       _dnsProbe = dnsProbe ?? _defaultDnsProbe {
     // CRITICAL: Lower concurrency prevents bandwidth death spiral on slow networks.
     // Default 10 on a 50kbps connection = 5kbps each = ALL timeout.
     // 4-6 is the sweet spot.
@@ -53,9 +55,17 @@ class ResilientFileService extends FileService {
   }
 
   final http.Client _httpClient;
+
+  /// Limits used for requests and cached responses in this bucket.
   final CacheBucketConfig config;
+
+  /// Tracks host failures across requests when configured.
   final HostCircuitBreaker? circuitBreaker;
+
+  /// Receives progress, retry, and failure events for this service.
   final CacheMetricsCallback? metricsCallback;
+
+  /// Default User-Agent sent on platforms that allow it.
   final String userAgent;
   final Future<void> Function() _dnsProbe;
 
@@ -81,6 +91,8 @@ class ResilientFileService extends FileService {
   /// **Why:** Probing `google.com` is unreliable in regions where Google is blocked.
   /// Probing the actual target guarantees the route is open.
   static Future<void> _defaultDnsProbe([String host = 'google.com']) async {
+    // Browsers perform DNS resolution as part of the HTTP request.
+    if (kIsWeb) return;
     try {
       final result = await InternetAddress.lookup(
         host,
@@ -151,7 +163,6 @@ class ResilientFileService extends FileService {
     safeHeaders.putIfAbsent('Accept-Encoding', () => 'gzip');
 
     final isRevalidation = _isRevalidationRequest(headers);
-    Object? lastError;
 
     // Acquire global slot - wait if too many concurrent downloads
     // This is critical for Yemen-grade networks
@@ -237,8 +248,7 @@ class ResilientFileService extends FileService {
             minFresh: config.minFresh,
             maxFresh: config.maxFresh,
           );
-        } on TimeoutException catch (e) {
-          lastError = e;
+        } on TimeoutException {
           circuitBreaker?.recordFailure(host);
 
           if (attempt == config.maxRetryAttempts - 1) {
@@ -268,7 +278,6 @@ class ResilientFileService extends FileService {
 
           await _backoff(attempt);
         } on _RetryableStatusException catch (e) {
-          lastError = e;
           circuitBreaker?.recordFailure(host);
 
           if (attempt == config.maxRetryAttempts - 1) {
@@ -293,7 +302,6 @@ class ResilientFileService extends FileService {
 
           await _backoff(attempt);
         } on Object catch (e) {
-          lastError = e;
           circuitBreaker?.recordFailure(host);
 
           if (!_isRetryable(e) || attempt == config.maxRetryAttempts - 1) {
@@ -334,8 +342,7 @@ class ResilientFileService extends FileService {
         }
       }
 
-      // Should never reach here
-      throw lastError ?? StateError('ResilientFileService failed unexpectedly');
+      throw StateError('No image request attempts configured');
     });
   }
 

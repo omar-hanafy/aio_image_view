@@ -1,5 +1,5 @@
-import 'package:flutter_test/flutter_test.dart';
 import 'package:aio_image_view/src/caching/cache_key_strategy.dart';
+import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   group('CacheKeyBuilder.normalizeUrl', () {
@@ -25,7 +25,8 @@ void main() {
     });
 
     test('strips AWS SigV4 params', () {
-      const url = 'https://s3.amazonaws.com/image.jpg'
+      const url =
+          'https://s3.amazonaws.com/image.jpg'
           '?X-Amz-Algorithm=AWS4-HMAC-SHA256'
           '&X-Amz-Credential=AKID'
           '&X-Amz-Date=20230101T000000Z'
@@ -37,7 +38,8 @@ void main() {
     });
 
     test('strips CloudFront signing params', () {
-      const url = 'https://cdn.example.com/image.jpg'
+      const url =
+          'https://cdn.example.com/image.jpg'
           '?Expires=1234567890'
           '&Signature=abc123'
           '&Key-Pair-Id=APKAI'
@@ -47,7 +49,8 @@ void main() {
     });
 
     test('strips common cache buster params', () {
-      const url = 'https://example.com/image.jpg'
+      const url =
+          'https://example.com/image.jpg'
           '?t=1234567890'
           '&ts=now'
           '&timestamp=123'
@@ -57,7 +60,8 @@ void main() {
     });
 
     test('preserves version params', () {
-      const url = 'https://example.com/image.jpg'
+      const url =
+          'https://example.com/image.jpg'
           '?v=2'
           '&version=1.0';
       final result = CacheKeyBuilder.normalizeUrl(url);
@@ -66,7 +70,8 @@ void main() {
     });
 
     test('preserves non-volatile params', () {
-      const url = 'https://example.com/image.jpg'
+      const url =
+          'https://example.com/image.jpg'
           '?width=100'
           '&height=100'
           '&quality=80'
@@ -87,13 +92,36 @@ void main() {
       );
     });
 
+    test('keeps repeated image transforms in their requested order', () {
+      const url = 'https://example.com/image.jpg';
+      expect(
+        CacheKeyBuilder.normalizeUrl('$url?op=crop&token=abc&w=20&op=blur'),
+        '$url?op=crop&op=blur&w=20',
+      );
+      expect(
+        CacheKeyBuilder.normalizeUrl('$url?op=blur&op=crop'),
+        isNot(CacheKeyBuilder.normalizeUrl('$url?op=crop&op=blur')),
+      );
+    });
+
+    test('preserves distinct URLs with non-UTF-8 query bytes', () {
+      const latin1 = 'https://example.com/image.jpg?s=%E9';
+      const utf8 = 'https://example.com/image.jpg?s=%C3%A9';
+      expect(CacheKeyBuilder.normalizeUrl(latin1), latin1);
+      expect(
+        CacheKeyBuilder.normalizeUrl(latin1),
+        isNot(CacheKeyBuilder.normalizeUrl(utf8)),
+      );
+    });
+
     test('handles invalid URL gracefully', () {
       const invalid = 'not-a-valid-url';
       expect(CacheKeyBuilder.normalizeUrl(invalid), invalid);
     });
 
     test('case-insensitive param matching', () {
-      const url = 'https://example.com/image.jpg'
+      const url =
+          'https://example.com/image.jpg'
           '?Token=abc123'
           '&X-AMZ-SIGNATURE=xyz';
       final result = CacheKeyBuilder.normalizeUrl(url);
@@ -169,11 +197,7 @@ void main() {
 
     test('handles empty userId string', () {
       const url = 'https://example.com/image.jpg';
-      final result = CacheKeyBuilder.build(
-        url,
-        userId: '',
-        isPrivate: true,
-      );
+      final result = CacheKeyBuilder.build(url, userId: '', isPrivate: true);
       // Empty userId should not create scoped key
       expect(result, isNot(startsWith('u:')));
     });

@@ -8,6 +8,7 @@ import 'package:aio_image_view/src/caching/resilient_file_service.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:mocktail/mocktail.dart';
 
 class MockHttpClient extends Mock implements http.Client {}
@@ -71,9 +72,9 @@ void main() {
         when(() => response.statusCode).thenReturn(200);
         when(() => response.headers).thenReturn({});
         when(() => response.contentLength).thenReturn(0);
-        when(() => response.stream).thenAnswer(
-          (_) => http.ByteStream(Stream.value(Uint8List(0))),
-        );
+        when(
+          () => response.stream,
+        ).thenAnswer((_) => http.ByteStream(Stream.value(Uint8List(0))));
         return response;
       });
 
@@ -82,6 +83,33 @@ void main() {
       // DNS probe should happen before retry (attempt > 0)
       expect(dnsChecks, greaterThan(0));
     });
+
+    test(
+      'retries a transient response using the platform default probe',
+      () async {
+        var requests = 0;
+        final service = ResilientFileService(
+          config: testConfig(maxRetryAttempts: 2),
+          httpClient: MockClient((request) async {
+            requests++;
+            if (requests == 1) return http.Response('', 503);
+            return http.Response.bytes(
+              [1, 2, 3],
+              200,
+              headers: {'content-type': 'image/png'},
+            );
+          }),
+        );
+
+        final response = await service.get('http://localhost/image.png');
+        expect(await response.content.expand((chunk) => chunk).toList(), [
+          1,
+          2,
+          3,
+        ]);
+        expect(requests, 2);
+      },
+    );
 
     test('fails fast if DNS probe fails', () async {
       final service = ResilientFileService(
@@ -119,9 +147,9 @@ void main() {
         when(() => response.statusCode).thenReturn(200);
         when(() => response.headers).thenReturn({});
         when(() => response.contentLength).thenReturn(0);
-        when(() => response.stream).thenAnswer(
-          (_) => http.ByteStream(Stream.value(Uint8List(0))),
-        );
+        when(
+          () => response.stream,
+        ).thenAnswer((_) => http.ByteStream(Stream.value(Uint8List(0))));
         return response;
       });
 
@@ -158,9 +186,9 @@ void main() {
       );
 
       // Setup failure to trigger synthetic response
-      when(() => mockClient.send(any())).thenThrow(
-        const SocketException('Offline'),
-      );
+      when(
+        () => mockClient.send(any()),
+      ).thenThrow(const SocketException('Offline'));
 
       final headers = {'If-None-Match': '"cached-etag"'};
 
@@ -173,39 +201,44 @@ void main() {
       expect(response.statusCode, 304);
       expect(response.eTag, '"cached-etag"');
     });
-    test('throws HttpException when captive portal (HTML) is detected',
-        () async {
-      final service = ResilientFileService(
-        httpClient: mockClient,
-        config: config,
-        dnsProbe: () async {},
-      );
+    test(
+      'throws HttpException when captive portal (HTML) is detected',
+      () async {
+        final service = ResilientFileService(
+          httpClient: mockClient,
+          config: config,
+          dnsProbe: () async {},
+        );
 
-      when(() => mockClient.send(any())).thenAnswer((_) async {
-        final response = MockStreamedResponse();
-        when(() => response.statusCode).thenReturn(200);
-        when(() => response.headers).thenReturn({});
-        when(() => response.contentLength).thenReturn(100);
-        // Stream starts with HTML signature
-        when(() => response.stream).thenAnswer(
-          (_) => http.ByteStream(
-            Stream.value(Uint8List.fromList(
-                '<html><body>Login</body></html>'.codeUnits)),
+        when(() => mockClient.send(any())).thenAnswer((_) async {
+          final response = MockStreamedResponse();
+          when(() => response.statusCode).thenReturn(200);
+          when(() => response.headers).thenReturn({});
+          when(() => response.contentLength).thenReturn(100);
+          // Stream starts with HTML signature
+          when(() => response.stream).thenAnswer(
+            (_) => http.ByteStream(
+              Stream.value(
+                Uint8List.fromList('<html><body>Login</body></html>'.codeUnits),
+              ),
+            ),
+          );
+          return response;
+        });
+
+        final response = await service.get('https://example.com/image.jpg');
+
+        expect(
+          response.content.drain<void>(),
+          throwsA(
+            isA<HttpException>().having(
+              (e) => e.message,
+              'message',
+              contains('Captive portal detected'),
+            ),
           ),
         );
-        return response;
-      });
-
-      final response = await service.get('https://example.com/image.jpg');
-
-      expect(
-        response.content.drain(),
-        throwsA(isA<HttpException>().having(
-          (e) => e.message,
-          'message',
-          contains('Captive portal detected'),
-        )),
-      );
-    });
+      },
+    );
   });
 }

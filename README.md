@@ -11,7 +11,7 @@ A battle-hardened image rendering and caching library for Flutter, designed for 
     *   **Exponential Backoff**: Smart retry logic with jitter to prevent thundering herds.
     *   **Captive Portal Detection**: Detects and rejects HTML/JSON masquerading as images (common in public WiFi).
     *   **Stale-if-Error**: Serves cached content if the network fails, ensuring an offline-first experience.
-    *   **DNS Probing**: Fails fast during retries if the device has no connectivity.
+    *   **DNS probing** checks the target host before native retries. Browsers resolve the host during the HTTP request.
 
 *   **⚡ Smart Caching**:
     *   **Multi-Bucket Architecture**: Separate storage policies for Avatars, Thumbnails, Content, and Icons.
@@ -20,7 +20,7 @@ A battle-hardened image rendering and caching library for Flutter, designed for 
 
 *   **🔒 Secure & Private**:
     *   **User-Scoped Caching**: Securely associates private images with the current user ID.
-    *   **Session Management**: Easily wipe user-specific data on logout to prevent cross-user data leaks.
+    *   **Session Management**: Clear files in the registry’s avatar and content buckets when the session ends.
 
 *   **🎨 Unified Interface**:
     *   **One Widget**: `ImageView` handles Network URLs, Assets, Local Files, and SVGs transparently.
@@ -29,21 +29,24 @@ A battle-hardened image rendering and caching library for Flutter, designed for 
 
 ## Installation
 
-Add the dependency to your `pubspec.yaml`:
+Install the package in your Flutter project.
 
-```yaml
-dependencies:
-  aio_image_view:
-    path: ./ # Or git/pub dependency
+```sh
+flutter pub add aio_image_view
 ```
+
+The minimum supported versions are Flutter 3.38.5 and Dart 3.10.4.
+
+To load network images, Android apps need `android.permission.INTERNET` in the main app manifest. Sandboxed macOS apps need `com.apple.security.network.client` enabled in both `DebugProfile.entitlements` and `Release.entitlements`. [Flutter networking setup](https://docs.flutter.dev/cookbook/networking/fetch-data)
 
 ## Setup
 
 Initialize the cache registry once at the start of your application (e.g., in `main.dart`).
 
 ```dart
-import 'package:flutter/material.dart';
 import 'package:aio_image_view/aio_image_view.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -86,7 +89,7 @@ ImageView(
   path: '/storage/emulated/0/Download/image.jpg',
 )
 
-// SVG (Auto-detected from extension or flag)
+// SVG (also recognized in URLs with query strings or fragments)
 ImageView(
   asset: 'assets/icons/home.svg',
   svgColor: Colors.blue, 
@@ -145,7 +148,7 @@ ImageView(
   isPrivateImage: true, // Cache key becomes "u:user_id_12345|https://..."
 )
 ```
-*Note: Images in the `avatar` bucket are marked private by default if `isPrivateImage` is not explicitly set.*
+The `avatar` bucket uses the active user ID by default in both `ImageView` and `imageCaches.providerFor`. To share an avatar across users deliberately, pass `isPrivateImage: false` to the widget or `isPrivate: false` to the provider. An explicit cache key takes precedence in both APIs. If one URL serves different bytes for different authorization headers, use user scoping or provide a distinct cache key for each representation.
 
 3.  **Clear on Logout (Critical):**
 
@@ -155,6 +158,8 @@ await imageCaches.clearUserCaches(); // Clears 'avatar' and 'content' buckets
 imageCaches.setUserId(null);
 ```
 
+Clearing applies to the registry’s stored files, including shared files in the two cleared buckets. Flutter’s decoded-image cache, compiled SVGs and caller-provided cache managers have their own lifetimes. A versioned image URL or cache key lets an app request fresh pixels when the same user signs in again.
+
 ### Loading & Error States
 
 Customize the user experience during loading or errors.
@@ -163,15 +168,13 @@ Customize the user experience during loading or errors.
 ImageView(
   url: imageUrl,
   
-  // Shimmer Effect
+  // The shimmer is shown until the image loads.
   useShimmerEffect: true,
   shimmerConfig: ShimmerConfig(
     baseColor: Colors.grey[300]!,
     highlightColor: Colors.grey[100]!,
   ),
 
-  // Custom Placeholders
-  placeholderWidget: MyLoadingSpinner(),
   errorWidget: Column(
     children: [
       Icon(Icons.error),
@@ -206,12 +209,32 @@ ImageView(
 ```
 
 #### Pre-caching / Prefetching
-You can manually interact with the cache managers if needed.
+Pass a provider to Flutter's `precacheImage` or `DecorationImage` with the same bucket and key as the widget.
 
 ```dart
-// Manually download a file to the thumbnail cache
-final file = await imageCaches.thumbnail.getSingleFile(url);
+await precacheImage(
+  imageCaches.providerFor(url, bucket: ImageCacheBucket.avatar),
+  context,
+);
 ```
+
+For a prefetch that needs authorization headers, use the same bucket and generated key directly.
+
+```dart
+await imageCaches.avatar.getSingleFile(
+  url,
+  key: imageCaches.buildCacheKey(url, isPrivate: true),
+  headers: headers,
+);
+```
+
+### Web image loading
+
+The URL and asset paths are tested in JavaScript and WebAssembly. The pub.dev platform report follows a native `dart:io` import in `flutter_cache_manager` and does not certify WebAssembly support for this dependency graph. [Cache manager platform report](https://pub.dev/packages/flutter_cache_manager/score)
+
+Ordinary public raster URLs use the browser's image loader. Headers, a custom cache manager, or a user-scoped cache key select an HTTP request through the manager. For cross-origin requests, the image server must allow the app's origin and any requested headers through CORS. The built-in browser buckets keep files in memory for the session. Native buckets use disk storage. Use assets or URLs for browser images. Local filesystem paths are available on native platforms.
+
+When decoding fails, the built-in browser cache checks the stored bytes before removing a corrupt image. Custom cache managers expose separate lookup and removal operations, so cleanup is best effort when another caller writes the same key concurrently.
 
 ## Architecture Details
 

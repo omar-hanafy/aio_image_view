@@ -1,52 +1,136 @@
+@TestOn('vm')
+library;
+
+import 'dart:io';
+
+import 'package:aio_image_view/aio_image_view.dart';
+import 'package:aio_image_view/src/caching/cache_directory_cleanup.dart';
 import 'package:aio_image_view/src/caching/persistent_file_system.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 
-class MockPathProviderPlatform extends PathProviderPlatform {
-  @override
-  Future<String?> getApplicationSupportPath() async {
-    return '/application/support';
-  }
+class _TestPaths extends PathProviderPlatform {
+  _TestPaths(this.root);
+  final Directory root;
+
+  late Directory support = Directory(p.join(root.path, 'support'));
+  late Directory temp = Directory(p.join(root.path, 'temp'));
 
   @override
-  Future<String?> getTemporaryPath() async {
-    return '/tmp';
-  }
+  Future<String> getApplicationSupportPath() async => support.path;
+
+  @override
+  Future<String> getTemporaryPath() async => temp.path;
 }
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  group('PersistentIOFileSystem', () {
-    setUp(() {
-      PathProviderPlatform.instance = MockPathProviderPlatform();
-    });
-
-    test('creates file in Application Support directory', () async {
-      // Note: We can't fully mock the internal LocalFileSystem used by PersistentIOFileSystem
-      // because it's hardcoded. However, we can verify the path resolution logic
-      // if we could inject the FS.
-      //
-      // Since PersistentIOFileSystem is a thin wrapper around LocalFileSystem + path_provider,
-      // and we can't easily inject a MemoryFileSystem into it without changing the prod code
-      // (it instantiates LocalFileSystem internally), we will focus on verifying
-      // that it calls getApplicationSupportDirectory.
-
-      // In a real unit test environment for this specific class, we'd ideally
-      // refactor PersistentIOFileSystem to accept a FileSystem dependency.
-      // For now, we'll verify the path logic via the path_provider mock interaction.
-
-      final fs = PersistentIOFileSystem('test_key');
-
-      // We can't easily test the side effects on the real file system in this environment
-      // without potentially messing with the host OS or failing due to permissions.
-      //
-      // STRATEGY: We will trust the manual verification of the path logic for now,
-      // as fully mocking `dart:io` `Directory` inside a class that hardcodes `LocalFileSystem`
-      // is brittle.
-
-      // However, we CAN verify that the class exists and compiles, which we've done.
-      expect(fs, isNotNull);
+  late _TestPaths paths;
+  setUp(() async {
+    final root = await Directory.systemTemp.createTemp('aio_image_');
+    paths = _TestPaths(root);
+    final previous = PathProviderPlatform.instance;
+    PathProviderPlatform.instance = paths;
+    addTearDown(() async {
+      PathProviderPlatform.instance = previous;
+      await root.delete(recursive: true);
     });
   });
+
+  test('recreates a missing bucket inside Application Support', () async {
+    final fs = PersistentIOFileSystem('img-avatar-v1');
+    final file = await fs.createFile('avatar.bin');
+    expect(
+      file.path,
+      p.join(paths.support.path, 'img-avatar-v1', 'avatar.bin'),
+    );
+    await file.writeAsBytes([1, 2]);
+    await file.parent.delete(recursive: true);
+
+    final replacement = await fs.createFile('avatar.bin');
+    expect(replacement.path, file.path);
+    await replacement.writeAsBytes([3]);
+    expect(await replacement.readAsBytes(), [3]);
+  });
+
+  test(
+    'startup removes only older versions of known cache directories',
+    () async {
+      final old = Directory(p.join(paths.support.path, 'img-avatar-v0'));
+      final oldTemp = Directory(p.join(paths.temp.path, 'img-content-v0'));
+      final keep = [
+        Directory(p.join(paths.support.path, 'img-avatar-v1')),
+        Directory(p.join(paths.support.path, 'img-avatar-v2')),
+        Directory(p.join(paths.support.path, 'img-avatar-videos')),
+        Directory(p.join(paths.support.path, 'img-avatar-v0-backup')),
+        Directory(p.join(paths.support.path, 'unrelated-v0')),
+      ];
+      for (final dir in [old, oldTemp, ...keep]) {
+        await dir.create(recursive: true);
+      }
+
+      imageCaches.initialize();
+      final hasAppTemp =
+          Platform.isAndroid || Platform.isIOS || Platform.isMacOS;
+      await Future.doWhile(() async {
+        if (!old.existsSync() && (!hasAppTemp || !oldTemp.existsSync())) {
+          return false;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        return true;
+      }).timeout(const Duration(seconds: 10));
+
+      expect(oldTemp.existsSync(), !hasAppTemp);
+      for (final dir in keep) {
+        expect(
+          dir.statSync().type,
+          FileSystemEntityType.directory,
+          reason: dir.path,
+        );
+      }
+    },
+  );
+
+  for (final os in ['linux', 'windows']) {
+    test(
+      '$os prunes application support and leaves the shared temp root alone',
+      () async {
+        final oldSupport = Directory(
+          p.join(paths.support.path, 'img-avatar-v0'),
+        );
+        final otherApp = Directory(p.join(paths.temp.path, 'img-content-v0'));
+        await oldSupport.create(recursive: true);
+        await otherApp.create(recursive: true);
+
+        await pruneOldCacheDirectories(os);
+
+        expect(oldSupport.existsSync(), isFalse);
+        expect(otherApp.existsSync(), isTrue);
+      },
+    );
+  }
+
+  test(
+    'macOS skips bare Foundation roots without a bundle directory',
+    () async {
+      paths.support = Directory(
+        p.join(paths.root.path, 'Library', 'Application Support'),
+      );
+      paths.temp = Directory(p.join(paths.root.path, 'Library', 'Caches'));
+      for (final root in [paths.support, paths.temp]) {
+        await Directory(
+          p.join(root.path, 'img-avatar-v0'),
+        ).create(recursive: true);
+      }
+      await pruneOldCacheDirectories('macos');
+      for (final root in [paths.support, paths.temp]) {
+        expect(
+          Directory(p.join(root.path, 'img-avatar-v0')).existsSync(),
+          isTrue,
+        );
+      }
+    },
+  );
 }

@@ -29,6 +29,7 @@ enum CacheMetricEventType {
 
 /// A cache metric event for tracking and debugging.
 class CacheMetricEvent {
+  /// Records a cache event for [url], with optional HTTP and retry details.
   const CacheMetricEvent({
     required this.type,
     required this.url,
